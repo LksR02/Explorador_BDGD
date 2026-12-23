@@ -86,7 +86,8 @@ CLAUDE_MODELS = {'data': [
      'capabilities': {'thinking': {'types': {'adaptive': {'supported': False}}}, 'effort': {'supported': False}}},
     {'id': 'claude-opus-5-6', 'display_name': 'Claude Opus 5.6', 'max_tokens': 128000,
      'allowed_fallback_models': ['claude-opus-4-8'],
-     'capabilities': {'thinking': {'types': {'adaptive': {'supported': True}}}, 'effort': {'supported': True}}},
+     'capabilities': {'thinking': {'types': {'adaptive': {'supported': True}}}, 'image_input': {'supported': True},
+                      'effort': {'supported': True, 'xhigh': {'supported': False}, **{level: {'supported': True} for level in ('low', 'medium', 'high', 'max')}}}},
 ]}
 
 

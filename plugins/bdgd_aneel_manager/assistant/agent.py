@@ -9,7 +9,7 @@ from .prompt import INSTRUCTIONS, context
 from .tool_definitions import DEFINITIONS
 from .tools import Outcome
 
-MAX_STEPS = 16
+MAX_STEPS = 40  # A didactic map takes several rounds: explore, draw, look, correct.
 LAST_STEP = '\n[Limite de etapas desta pergunta atingido: responda agora com o que já foi obtido, sem novas consultas.]'
 
 
@@ -23,6 +23,8 @@ class Exchange:
     model: str = ''
     usage: dict = field(default_factory=dict)
     charts: list = field(default_factory=list)
+    mapped: bool = False  # The answer drew or changed the map.
+    files: list = field(default_factory=list)  # Exported maps: ``{'path', 'layout'}``.
 
 
 class Conversation:
@@ -39,8 +41,11 @@ class Conversation:
         provider.start(INSTRUCTIONS, DEFINITIONS, [(item.question, item.answer) for item in self.exchanges])
         self._provider, self._context = provider, None
 
-    def ask(self, question, model, mode, emit, cancellation):
+    def ask(self, question, model, mode, emit, cancellation, effort=lambda: None):
         """Answer one question; ``emit(kind, value)`` reports progress.
+
+        ``effort()`` is read before each step, so a change made while the
+        assistant works is already used by the next one.
 
         On failure or cancellation the question leaves no trace in the memory
         sent to the model, so it can simply be asked again.
@@ -52,7 +57,7 @@ class Conversation:
         provider.add_user(prefix + question)
         self._context = marker
         try:
-            self._loop(provider, model, exchange, emit, cancellation)
+            self._loop(provider, model, exchange, emit, cancellation, effort)
         except BaseException as error:
             provider.rewind(checkpoint)
             self._context = previous_context
@@ -62,11 +67,12 @@ class Conversation:
         self.exchanges.append(exchange)
         return exchange
 
-    def _loop(self, provider, model, exchange, emit, cancellation):
+    def _loop(self, provider, model, exchange, emit, cancellation, effort):
         sources = {}
         usage = {'input': 0, 'output': 0}
         for step in range(1, MAX_STEPS + 1):
-            turn = provider.run(model, lambda text: emit('text', text), cancellation)
+            provider.effort = effort() or None
+            turn = provider.next_turn(model, lambda text: emit('text', text), cancellation)
             for key in usage:
                 usage[key] += turn.usage.get(key, 0)
             if turn.stop == 'refusal':
@@ -91,16 +97,21 @@ class Conversation:
                 emit('tool_start', {'id': call.id, 'name': call.name, 'arguments': call.arguments or {}})
                 outcome = self._run(call, cancellation)
                 emit('tool_end', {'id': call.id, 'name': call.name, 'outcome': outcome})
-                stored = outcome.event.get('result') if outcome.event.get('kind') in ('query', 'change') else None
-                if stored is not None:
-                    exchange.results.append(stored)
-                    sources.update(dict.fromkeys(stored.data.sources))
-                if outcome.event.get('kind') == 'chart':
-                    exchange.charts.append(outcome.event['chart'])
-                answers.append((call, outcome.text, outcome.error))
+                event, kind = outcome.event, outcome.event.get('kind')
+                if kind == 'query':
+                    exchange.results.append(event['result'])
+                    sources.update(dict.fromkeys(event['result'].data.sources))
+                elif kind == 'chart':
+                    exchange.charts.append(event['chart'])
+                elif kind in ('map', 'composition'):
+                    exchange.mapped = True
+                    sources.update(dict.fromkeys(event.get('sources', ())))
+                elif kind == 'file':
+                    exchange.files.append({'path': event['path'], 'layout': event['layout']})
+                answers.append((call, outcome.text, outcome.error, outcome.image))
             if step == MAX_STEPS - 1:
-                call, text, error = answers[-1]
-                answers[-1] = (call, text + LAST_STEP, error)
+                call, text, error, image = answers[-1]
+                answers[-1] = (call, text + LAST_STEP, error, image)
             provider.add_results(answers)
         raise ApiError('invalid', 'A pergunta exigiu etapas demais. Tente torná-la mais específica.')
 

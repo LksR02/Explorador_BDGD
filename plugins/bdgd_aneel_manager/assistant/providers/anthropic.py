@@ -5,16 +5,18 @@ part of the Python shipped with QGIS.
 """
 from __future__ import annotations
 
+import base64
 import json
 
 from ..http_client import ApiError, classify
-from .base import ModelInfo, Provider, ToolCall, Turn, interrupted, load_event
+from .base import EFFORTS, ModelInfo, Provider, ToolCall, Turn, effort_traits, interrupted, load_event
 
 API = 'https://api.anthropic.com/v1'
 VERSION = '2026-10-21'
 FALLBACK_BETA = 'server-side-fallback-2026-07-01'
 DEFAULT_MODEL = 'claude-opus-5-6'
 MAX_TOKENS = 32_000
+DEEP_TOKENS = 64_000  # Reasoning counts towards the limit, so the deepest levels need more room.
 # Statuses that error events inside a stream correspond to.
 STREAM_STATUS = {'overloaded_error': 529, 'rate_limit_error': 429, 'api_error': 500, 'timeout_error': 504,
                  'authentication_error': 401, 'permission_error': 403, 'billing_error': 402, 'not_found_error': 404}
@@ -43,10 +45,12 @@ class AnthropicProvider(Provider):
         for item in answer.get('data', []):
             capabilities = item.get('capabilities') or {}
             thinking = (capabilities.get('thinking') or {}).get('types') or {}
+            effort = capabilities.get('effort') or {}
+            levels = [level for level in EFFORTS if (effort.get(level) or {}).get('supported')] if effort.get('supported') else []
             traits = {'adaptive': bool((thinking.get('adaptive') or {}).get('supported')),
-                      'effort': bool((capabilities.get('effort') or {}).get('supported')),
+                      'vision': bool((capabilities.get('image_input') or {}).get('supported')),
                       'fallback': bool(item.get('allowed_fallback_models')),
-                      'max_tokens': item.get('max_tokens') or MAX_TOKENS}
+                      'max_tokens': item.get('max_tokens') or MAX_TOKENS, **effort_traits(levels, 'medium')}
             models.append(ModelInfo(item['id'], item.get('display_name') or item['id'], traits))
         self._known = {model.id: model.traits for model in models}
         return sorted(models, key=lambda model: model.id != DEFAULT_MODEL)
@@ -68,13 +72,26 @@ class AnthropicProvider(Provider):
 
     def add_results(self, results):
         self.messages.append({'role': 'user', 'content': [
-            {'type': 'tool_result', 'tool_use_id': call.id, 'content': text, 'is_error': error}
-            for call, text, error in results]})
+            {'type': 'tool_result', 'tool_use_id': call.id, 'content': self._content(text, image), 'is_error': error}
+            for call, text, error, image in results]})
+
+    def forget_images(self):
+        for block in self.messages[-1]['content']:
+            if isinstance(block.get('content'), list):
+                block['content'] = block['content'][0]['text']
+
+    def _content(self, text, image):
+        if not image or not self.vision:
+            return text
+        source = {'type': 'base64', 'media_type': image[1], 'data': base64.b64encode(image[0]).decode('ascii')}
+        return [{'type': 'text', 'text': text}, {'type': 'image', 'source': source}]
 
     def run(self, model, on_text, cancellation):
         traits = self._traits(model)
+        effort = self.effort if self.effort in traits.get('efforts', ()) else traits.get('effort')
+        room = DEEP_TOKENS if effort in ('xhigh', 'max') else MAX_TOKENS
         body = {
-            'model': model, 'max_tokens': min(MAX_TOKENS, traits.get('max_tokens', MAX_TOKENS)), 'stream': True,
+            'model': model, 'max_tokens': min(room, traits.get('max_tokens', MAX_TOKENS)), 'stream': True,
             'system': [{'type': 'text', 'text': self.instructions}],
             'tools': [{'name': tool.name, 'description': tool.description, 'input_schema': tool.schema,
                        'eager_input_streaming': True} for tool in self.tools],
@@ -82,8 +99,8 @@ class AnthropicProvider(Provider):
         }
         if traits.get('adaptive'):
             body['thinking'] = {'type': 'adaptive'}
-        if traits.get('effort'):
-            body['output_config'] = {'effort': 'medium'}
+        if effort:
+            body['output_config'] = {'effort': effort}
         if traits.get('fallback'):
             # If a safety filter declines a harmless question, Anthropic retries
             # it on the model recommended for that case.

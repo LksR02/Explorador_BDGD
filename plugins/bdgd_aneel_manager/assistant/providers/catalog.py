@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from ..sign_in import ChatGPTAccount
 from .anthropic import AnthropicProvider
+from .base import EFFORTS, effort_traits
 from .chat_completions import ChatCompletionsProvider
 from .openai_responses import OpenAIProvider
 
@@ -59,11 +60,11 @@ def create(key, store, http):
     if key == 'openai':
         return OpenAIProvider(lambda: saved.get('key', ''), http)
     if key == 'gemini':
-        return ChatCompletionsProvider(GEMINI_URL, saved.get('key', ''), http, model_filter=_gemini_chat)
+        return ChatCompletionsProvider(GEMINI_URL, saved.get('key', ''), http, model_filter=_gemini_chat, traits=_gemini_traits)
     if key == 'openrouter':
         return ChatCompletionsProvider(OPENROUTER_URL, saved.get('key', ''), http,
                                        listing=f'{OPENROUTER_URL}/models?supported_parameters=tools',
-                                       model_filter=lambda item: ':batch' not in item['id'])
+                                       model_filter=lambda item: ':batch' not in item['id'], traits=_openrouter_traits, nested=True)
     return ChatCompletionsProvider(saved.get('address') or LOCAL_URL, saved.get('key', ''), http)
 
 
@@ -71,6 +72,22 @@ def _gemini_chat(item):
     name = item['id'].rsplit('/', 1)[-1]
     return name.startswith('gemini') and not any(word in name for word in (
         'embedding', 'image', 'tts', 'live', 'audio', 'banana', 'robotics', 'computer'))
+
+
+def _gemini_traits(item):
+    """Levels the compatible address translates; ``xhigh`` only exists in these models."""
+    deepest = ('xhigh',) if any(name in item['id'] for name in ('neon', 'helium', 'hydrogen')) else ()
+    return {**effort_traits(('low', 'medium', 'high', *deepest)), 'vision': True}
+
+
+def _openrouter_traits(item):
+    reasoning, traits = item.get('reasoning') or {}, {}
+    if 'supported_efforts' in reasoning:
+        levels = reasoning['supported_efforts'] or EFFORTS  # None means that every level is accepted.
+        if reasoning.get('mandatory'):
+            levels = [level for level in levels if level != 'none']
+        traits = effort_traits(levels, reasoning.get('default_effort'))
+    return {**traits, 'vision': 'image' in ((item.get('architecture') or {}).get('input_modalities') or ())}
 
 
 def connected(key, store):

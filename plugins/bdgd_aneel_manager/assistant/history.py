@@ -44,14 +44,18 @@ class History:
 
     def recent(self, limit=20):
         """``(identifier, title, bases)`` from the newest to the oldest."""
+        return [entry[:3] for entry in self.entries(limit)]
+
+    def entries(self, limit=20):
+        """``(identifier, title, bases, time)`` from the newest to the oldest."""
         if not self.folder.is_dir():
             return []
-        files = sorted(self.folder.glob('*.json'), key=lambda path: path.stat().st_mtime, reverse=True)
+        files = sorted(((path.stat().st_mtime, path) for path in self.folder.glob('*.json')), reverse=True)
         items = []
-        for path in files[:limit]:
+        for moment, path in files[:limit]:
             try:
                 content = json.loads(path.read_text(encoding='utf-8'))
-                items.append((path.stem, content['titulo'], content.get('bases', [])))
+                items.append((path.stem, content['titulo'], content.get('bases', []), moment))
             except (OSError, ValueError, KeyError):
                 continue
         return items
@@ -74,7 +78,7 @@ def _title(question, size=64):
 
 def _dump(exchange):
     return {'pergunta': exchange.question, 'resposta': exchange.answer, 'fontes': exchange.sources, 'modelo': exchange.model,
-            'graficos': [asdict(chart) for chart in exchange.charts],
+            'graficos': [asdict(chart) for chart in exchange.charts], 'mapa': exchange.mapped, 'arquivos': exchange.files,
             'resultados': [{'id': item.identifier, 'objetivo': item.purpose, 'sql': item.data.sql, 'colunas': item.data.columns,
                             'linhas': item.data.rows[:SAVED_ROWS], 'fontes': item.data.sources, 'tempo': item.data.elapsed,
                             'parcial': item.data.truncated or len(item.data.rows) > SAVED_ROWS} for item in exchange.results]}
@@ -85,4 +89,5 @@ def _load(item):
         entry['sql'], entry['colunas'], entry['linhas'], entry['parcial'], entry['tempo'],
         tuple(map(tuple, entry['fontes'])))) for entry in item['resultados']]
     charts = [Chart(**{**chart, 'series': [tuple(series) for series in chart['series']]}) for chart in item['graficos']]
-    return Exchange(item['pergunta'], item['resposta'], tuple(map(tuple, item['fontes'])), results, item['modelo'], {}, charts)
+    return Exchange(item['pergunta'], item['resposta'], tuple(map(tuple, item['fontes'])), results, item['modelo'], {}, charts,
+                    bool(item.get('mapa')), list(item.get('arquivos', [])))

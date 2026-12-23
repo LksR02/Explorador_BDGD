@@ -1,3 +1,4 @@
+import base64
 import http.client
 import io
 import json
@@ -52,7 +53,8 @@ class McpTests(unittest.TestCase):
         self.assertEqual((status, answer['result']['supportedVersions'][0]), (200, MODERN))
         status, answer = self.modern('tools/list')
         names = [tool['name'] for tool in answer['result']['tools']]
-        self.assertEqual(names, ['listar_bases', 'listar_tabelas', 'descrever_tabela', 'consultar', 'mostrar_no_mapa', 'alterar_dev'])
+        self.assertEqual(names, ['listar_bases', 'listar_tabelas', 'descrever_tabela', 'consultar', 'desenhar_camada', 'compor_mapa', 'ver_mapa',
+                                 'exportar_mapa'])
         self.assertEqual(answer['result']['resultType'], 'complete')
         status, answer = self.modern('tools/call', COUNT)
         self.assertEqual(json.loads(answer['result']['content'][0]['text'])['linhas'], [[240]])
@@ -121,12 +123,27 @@ class McpTests(unittest.TestCase):
                     {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': COUNT})
         answers = self.bridge(self.folder, *messages)
         self.assertEqual(json.loads(answers[3]['result']['content'][0]['text'])['linhas'], [[240]])
-        self.assertEqual((len(answers[2]['result']['tools']), answers[None]['error']['code']), (6, -32700))
+        self.assertEqual((len(answers[2]['result']['tools']), answers[None]['error']['code']), (8, -32700))
         self.server.stop()
         closed = self.bridge(self.folder, *messages)
-        self.assertEqual(len(closed[2]['result']['tools']), 6)
+        self.assertEqual(len(closed[2]['result']['tools']), 8)
         self.assertTrue(closed[3]['result']['isError'])
         self.assertIn('abrir o QGIS', closed[3]['result']['content'][0]['text'])
+
+
+    def test_picture_of_the_map_reaches_the_external_program(self):
+        class Map:
+            def describe(self):
+                return {'titulo': 'Rede'}
+
+            def snapshot(self):
+                return b'figura', 'image/jpeg'
+
+        self.server.toolbox.services = Map()
+        view = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'ver_mapa', 'arguments': {}}}
+        for content in (self.modern('tools/call', view['params'])[1]['result']['content'], self.bridge(self.folder, view)[1]['result']['content']):
+            self.assertEqual([item['type'] for item in content], ['text', 'image'])
+            self.assertEqual((base64.b64decode(content[1]['data']), content[1]['mimeType']), (b'figura', 'image/jpeg'))
 
 
 class SecretStoreTests(unittest.TestCase):
@@ -149,7 +166,7 @@ class SecretStoreTests(unittest.TestCase):
 
 class ProtocolTests(unittest.TestCase):
     def test_malformed_messages(self):
-        protocol = McpProtocol(lambda *_: ('', False))
+        protocol = McpProtocol(lambda *_: ('', False, ()))
         for message in (None, [], {}, {'jsonrpc': '2.0', 'method': 1}, {'jsonrpc': '2.0', 'id': True, 'method': 'ping'}):
             with self.subTest(message=message):
                 self.assertEqual(protocol.handle(message)[0], 400)

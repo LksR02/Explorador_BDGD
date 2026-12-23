@@ -1,13 +1,20 @@
 """What the BDGD schemas of a PostgreSQL database contain. No QGIS imports.
 
-Every base imported by the plugin exists twice: ``enel_rj_2024`` is the original
-as published by ANEEL and ``enel_rj_2024_dev`` is the copy meant to be changed.
+Each base is one schema, such as ``enel_rj_2024``.  Version 0.22 also created an
+editable copy, ``enel_rj_2024_dev``; copies are no longer used and are only
+listed so that the user can delete them.
 """
 from __future__ import annotations
 
 import re
 
-DEV_SUFFIX = "_dev"
+COPIES_SQL = r"""
+SELECT n.nspname, COALESCE(sum(pg_total_relation_size(c.oid)), 0)::bigint
+FROM pg_namespace n LEFT JOIN pg_class c ON c.relnamespace=n.oid AND c.relkind='r'
+WHERE n.nspname ~ '^[a-zA-Z0-9_]+_[0-9]{4}_dev$'
+  AND EXISTS (SELECT 1 FROM pg_namespace o WHERE o.nspname=left(n.nspname, -4))
+GROUP BY n.nspname ORDER BY n.nspname
+"""
 IMPORTS_SQL = ("SELECT schema_destino,tabela_destino,distribuidora,ano,status,row_count "
                "FROM bdgd_admin.import_log")
 CATALOG_SQL = """
@@ -33,12 +40,13 @@ SELECT n.nspname, c.relname, c.reltuples::bigint,
            AND pg.atttypid IN (SELECT oid FROM pg_type WHERE typname IN ('geometry','geography'))
          WHERE pc.relnamespace=n.oid AND lower(pc.relname)='ponnot'
          ORDER BY pg.attnum LIMIT 1
-       ), '')
+       ), ''),
+       EXISTS (SELECT 1 FROM pg_trigger tg WHERE tg.tgrelid=c.oid AND tg.tgname='bdgd_original')
 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
 LEFT JOIN pg_attribute g ON g.attrelid=c.oid AND g.attnum>0 AND NOT g.attisdropped
   AND g.atttypid IN (SELECT oid FROM pg_type WHERE typname IN ('geometry','geography'))
 WHERE c.relkind IN ('r','p')
-  AND n.nspname ~ '^[a-zA-Z0-9_]+_[0-9]{4}(_dev)?$'
+  AND n.nspname ~ '^[a-zA-Z0-9_]+_[0-9]{4}$'
   AND has_schema_privilege(n.oid, 'USAGE')
 ORDER BY n.nspname DESC, c.relname, g.attname
 """
@@ -54,21 +62,20 @@ def catalog_entries(rows, imports):
             semantic[0] is True or str(semantic[0]).lower() in ("true", "t", "1")
         ) if semantic else False
         ponnot_geometry = str(semantic[1] or '') if len(semantic) > 1 else ''
-        match = re.fullmatch(r"(.+)_(\d{4})(_dev)?", str(schema))
+        protected = str(semantic[2]).lower() in ("true", "t", "1") if len(semantic) > 2 else False
+        match = re.fullmatch(r"(.+)_(\d{4})", str(schema))
         if not match:
             continue
         logged = provenance.get((str(schema), str(table)))
-        dev = bool(match[3])
-        counted = bool(logged) and logged[4] == "success" and logged[5] is not None and not dev
+        counted = bool(logged) and logged[4] == "success" and logged[5] is not None
         entries.append({
             "schema": str(schema), "table": str(table),
             "distributor": str(logged[2]) if logged else match[1].upper(),
             "year": int(logged[3]) if logged else int(match[2]),
-            # The dev copy changes after the import: its logged count would be outdated.
             "rows": int(logged[5]) if counted else int(estimate or 0),
             "count_source": "na importação" if counted else "estimativa",
-            "status": str(logged[4]) if logged else "success" if dev else "sem registro de importação",
-            "dev": dev,
+            "status": str(logged[4]) if logged else "sem registro de importação",
+            "protected": protected,
             "geometry": str(geometry or ""), "key": str(key or ""),
             "references_ponnot": references_ponnot and bool(ponnot_geometry),
             "ponnot_geometry": ponnot_geometry,

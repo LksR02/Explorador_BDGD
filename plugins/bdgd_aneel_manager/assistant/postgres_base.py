@@ -3,10 +3,6 @@
 Same interface as ``local_base.LocalEngine``.  PostgreSQL has no per-statement
 authorizer, so the limits are layered:
 
-Queries only read.  Changes are possible in dev copies alone, through
-:meth:`PostgresEngine.change`, under a database role that owns that copy and
-cannot write anywhere else.  For queries:
-
 1. ``sql_guard`` accepts a single SELECT and a fixed set of functions;
 2. the transaction is read-only, has a time limit, and gives up superuser
    rights (``pg_read_all_data`` can read tables but not server files);
@@ -24,12 +20,13 @@ import time
 from dataclasses import dataclass
 
 from ..postgres_catalog import read_entries
-from .dictionary import MUNICIPALITIES, domain_columns, domain_rows, domains
+from .dictionary import ACTIVITIES, MUNICIPALITIES, domain_columns, domain_rows, domains
+from .ibge import COLUMNS as ACTIVITY_COLUMNS
 from .local_base import (
     CIRCUITS, MAX_SEGMENTS, BaseError, Cancelled, Places, QueryFailed, QueryResult, TableInfo, _plain,
 )
 from .sql_guard import (
-    COMMON_FUNCTIONS, GEOMETRY_FUNCTIONS, QueryRejected, check_change, check_statement, identifiers, prepend_ctes, qualifiers,
+    COMMON_FUNCTIONS, GEOMETRY_FUNCTIONS, QueryRejected, check_statement, identifiers, prepend_ctes, qualifiers,
 )
 
 POSTGRES_FUNCTIONS = (COMMON_FUNCTIONS | GEOMETRY_FUNCTIONS) - {'median', 'percentile', 'distancia_km', 'typeof',
@@ -44,6 +41,8 @@ AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass 
 """
 UNAVAILABLE = 'Não foi possível conectar ao PostgreSQL. Verifique se o banco está ligado e a conexão salva no QGIS.'
 LOST_CONNECTION = {None, '57P01', '57P02', '57P03', '08000', '08003', '08006'}
+# Kinds of the columns kept in a map layer, by PostgreSQL type; the others become text.
+TYPES = {16: 'integer', 20: 'integer', 21: 'integer', 23: 'integer', 700: 'real', 701: 'real', 1700: 'real'}
 HEX_GEOMETRY = re.compile(r'^0[01][0-9A-Fa-f]{40,}$')
 COLUMNS_SQL = """
 SELECT a.attname, format_type(a.atttypid, a.atttypmod)
@@ -57,13 +56,12 @@ class PostgresBase:
     distributor: str
     year: int
     schema: str
-    dev: bool = False
     title: str = 'PostgreSQL'
     ready, dialect = True, 'postgres'
 
     @property
     def name(self):
-        return f'{self.distributor}_{self.year}' + ('_DEV' if self.dev else '')
+        return f'{self.distributor}_{self.year}'
 
 
 def quote(name):
@@ -81,17 +79,17 @@ def literal(value):
 class PostgresEngine:
     dialect = 'postgres'
 
-    def __init__(self, connection_info, entries, municipalities=None, connect=None):
+    def __init__(self, connection_info, entries, municipalities=None, connect=None, activities=()):
         if not entries:
             raise BaseError('Selecione ao menos uma base no PostgreSQL.')
         self._connection_info, self._connect = connection_info, connect
-        self._municipalities = municipalities or {}
+        self._municipalities, self._activities = municipalities or {}, activities
         self._entries, self.bases = {}, {}
-        for entry in sorted(entries, key=lambda item: item['schema']):  # Original before dev.
+        for entry in sorted(entries, key=lambda item: item['schema']):
             if not entry.get('readable', True) or entry.get('status') in ('running', 'failed'):
                 continue
             schema = entry['schema']
-            self.bases[schema] = PostgresBase(entry['distributor'], entry['year'], schema, bool(entry.get('dev')))
+            self.bases[schema] = PostgresBase(entry['distributor'], entry['year'], schema)
             self._entries.setdefault(schema, {})[entry['table'].upper()] = entry
         if not self.bases:
             raise BaseError('As bases selecionadas não têm tabelas legíveis no PostgreSQL.')
@@ -99,7 +97,7 @@ class PostgresEngine:
         self._unprivileged, self._redefined = False, set()
 
     @classmethod
-    def of_database(cls, connection_info, municipalities=None):
+    def of_database(cls, connection_info, municipalities=None, activities=()):
         """Engine for every BDGD schema of a database; None when it has none."""
         try:
             from psycopg2 import connect
@@ -111,7 +109,7 @@ class PostgresEngine:
                        if entry['readable'] and entry['status'] not in ('running', 'failed')]
         finally:
             connection.close()
-        return cls(connection_info, entries, municipalities) if entries else None
+        return cls(connection_info, entries, municipalities, activities=activities) if entries else None
 
     @property
     def signature(self):
@@ -200,87 +198,17 @@ class PostgresEngine:
         if connection is not None:
             connection.cancel()
 
-    # --------------------------------------------------------------- changes
-    def change(self, schema, sql, apply, purpose='', origin='chat', timeout=300, cancelled=lambda: False):
-        """Run one statement in a dev copy; undone unless ``apply``. Returns a QueryResult with the affected rows."""
-        base = self.bases[schema]
-        if not base.dev:
-            raise QueryRejected(f'{schema} é a versão original e não pode ser alterada. Use a versão dev.')
-        statement, tokens = check_change(sql, POSTGRES_FUNCTIONS)
-        manipulates = tokens[0].text.lower() in ('insert', 'update', 'delete', 'with')
-        prepared = prepend_ctes(statement, tokens, self._references(tokens)) if manipulates else statement
-        with self._lock:
-            self._session()  # Verifies the connection and the functions rewritten in this database.
-            redefined = self._redefined & identifiers(tokens)
-            if redefined:
-                raise QueryRejected(f'A função {min(redefined).lower()} foi redefinida neste banco e não pode ser usada.')
-            connection = self._open()
-            started, finished = time.monotonic(), threading.Event()
-            threading.Thread(target=self._watch, args=(cancelled, finished, connection), daemon=True).start()
-            sources = ((base.name, ''),)
-            try:
-                with connection.cursor() as cursor:
-                    cursor.execute(f'SET LOCAL statement_timeout = {int(timeout * 1000)}')
-                    cursor.execute("SET LOCAL lock_timeout = '10s'")
-                    cursor.execute(f'SET LOCAL search_path = {quote(schema)}, public')
-                    try:
-                        cursor.execute(f'SET LOCAL ROLE {quote(schema)}')
-                    except Exception:
-                        raise QueryRejected(f'{schema} não foi criada por este complemento. Na página do PostgreSQL, use Criar '
-                                            'versão dev para que ela possa ser alterada com segurança.') from None
-                    if manipulates or 'select' in {token.text.lower() for token in tokens if token.kind == 'word'}:
-                        cursor.execute('EXPLAIN (VERBOSE, FORMAT JSON) ' + prepared)
-                        sources = self._check_plan(cursor.fetchone()[0], tokens, writing=True) or sources
-                    cursor.execute(prepared)
-                    count = cursor.rowcount if manipulates or cursor.rowcount > 0 else None
-                    if apply:
-                        cursor.execute('RESET ROLE')
-                        cursor.execute('INSERT INTO bdgd_admin.dev_log (schema_dev, origem, objetivo, comando, linhas) '
-                                       'VALUES (%s, %s, %s, %s, %s)', (schema, origin, purpose, statement, count))
-                        connection.commit()
-            except (QueryRejected, QueryFailed):
-                raise
-            except Exception as error:
-                if cancelled():
-                    raise Cancelled() from None
-                if getattr(error, 'pgcode', None) == '42501':
-                    raise QueryRejected(f'Só {schema} pode ser alterada. A versão original e o restante do banco são protegidos.') from None
-                if getattr(error, 'pgcode', None) == '55P03':
-                    raise QueryFailed('A tabela está em uso por outra janela ou edição no QGIS. Peça para salvar ou cancelar a edição.') from None
-                raise self._explain(error, timeout) from None
-            finally:
-                finished.set()
-                self._end(connection)
-                connection.close()
-        if apply:
-            self._reload()
-        return QueryResult(statement, ['linhas_afetadas'], [[count]], False, time.monotonic() - started, sources)
-
-    def _reload(self):
-        """Tables and columns may have changed in the dev copies."""
-        with self._lock:
-            self._columns.clear()
-            entries = read_entries(self._session())
-            for schema in self.bases:
-                self._entries[schema] = {entry['table'].upper(): entry for entry in entries if entry['schema'] == schema}
-
     # ------------------------------------------------------------- catalogue
     def tables(self, schema):
         return [self._table(schema, entry, columns=False) for entry in self._entries[schema].values()]
 
     def table(self, schema, name):
-        entry = self._find(schema, name)
-        if entry is None and self.bases[schema].dev:
-            self._reload()  # The user may have created it in QGIS.
-            entry = self._find(schema, name)
+        entry = self._entries[schema].get(name.upper()) or self._entries[schema].get(name.upper() + '_TAB')
         return self._table(schema, entry) if entry else None
-
-    def _find(self, schema, name):
-        return self._entries[schema].get(name.upper()) or self._entries[schema].get(name.upper() + '_TAB')
 
     def _table(self, schema, entry, columns=True):
         key = (schema, entry['table'])
-        if columns and (key not in self._columns or self.bases[schema].dev):  # Dev tables change.
+        if columns and key not in self._columns:
             self._columns[key] = tuple(self._internal(COLUMNS_SQL, key))
         return TableInfo(entry['table'], max(0, int(entry.get('rows') or 0)),
                          'geometria' if entry.get('geometry') else '', entry['table'], self._columns.get(key, ()))
@@ -325,6 +253,9 @@ class PostgresEngine:
                 rows.append((code, match[1], match[2]) if match else (code, label, None))
             values = ', '.join('(' + ', '.join(map(literal, row)) + ')' for row in rows or [('', None, None)])
             definitions.append(f'{MUNICIPALITIES.lower()}(cod_id, nome, uf) AS (VALUES {values})')
+        if ACTIVITIES in used:
+            values = ', '.join('(' + ', '.join(map(literal, row)) + ')' for row in self._activities or [('',) + (None,) * 4])
+            definitions.append(f'{ACTIVITIES.lower()}({", ".join(ACTIVITY_COLUMNS).lower()}) AS (VALUES {values})')
         return definitions
 
     def query(self, sql, max_rows=5000, timeout=90, cancelled=lambda: False):
@@ -366,7 +297,7 @@ class PostgresEngine:
                 connection.cancel()
                 return
 
-    def _check_plan(self, plan, tokens, writing=False):
+    def _check_plan(self, plan, tokens):
         """Every relation the query would read must be a selected BDGD table."""
         if isinstance(plan, str):
             plan = json.loads(plan)
@@ -383,7 +314,7 @@ class PostgresEngine:
         if outside or functions - POSTGRES_FUNCTIONS:
             raise QueryRejected('A consulta tenta usar algo fora das bases BDGD. Use somente as tabelas listadas '
                                 'e funções de leitura.')
-        if len(self.bases) > 1 and not writing:  # A change resolves plain names in its dev copy.
+        if len(self.bases) > 1:
             named = qualifiers(tokens)
             for schema, name in relations:
                 if schema.upper() not in named:
@@ -405,6 +336,80 @@ class PostgresEngine:
         return QueryFailed(f'Erro no SQL: {_message(error)}')
 
     # ------------------------------------------------------------ map support
+    def features(self, sql, start, add, limit, simplify=0.0, as_point=False, timeout=300, cancelled=lambda: False):
+        """Send to ``add(values, wkb)`` each row of a query that returns a geometry.
+
+        ``start(columns)`` receives ``(name, type)`` first.  Same checks as
+        :meth:`query`, on a connection of its own: a map of a whole network
+        may take a while and must not hold the other questions.
+        """
+        statement, tokens = check_statement(sql, 'postgres', POSTGRES_FUNCTIONS)
+        prepared = prepend_ctes(statement, tokens, self._references(tokens))
+        with self._lock:
+            self._session()  # Verifies the connection and the functions rewritten in this database.
+        redefined = self._redefined & identifiers(tokens)
+        if redefined:
+            raise QueryRejected(f'A função {min(redefined).lower()} foi redefinida neste banco e não pode ser usada.')
+        connection, finished = self._open(), threading.Event()
+        connection.set_session(readonly=True, autocommit=False)
+        threading.Thread(target=self._watch, args=(cancelled, finished, connection), daemon=True).start()
+        try:
+            with connection.cursor() as cursor:
+                self._begin(cursor, timeout)
+                cursor.execute('EXPLAIN (VERBOSE, FORMAT JSON) ' + prepared)
+                sources = self._check_plan(cursor.fetchone()[0], tokens)
+                cursor.execute("SELECT oid, typname FROM pg_type WHERE typname IN ('geometry', 'geography')")
+                spatial = dict(cursor.fetchall())
+                cursor.execute(f'SELECT * FROM ({prepared}) AS q LIMIT 0')
+                columns = [(item[0], item[1]) for item in cursor.description]
+                shapes = [index for index, (_, kind) in enumerate(columns) if kind in spatial]
+                if not shapes:
+                    raise QueryRejected('A consulta não devolve geometria. Inclua uma coluna geom (como t.geom ou ST_Collect(t.geom) AS geom) '
+                                        'ou use localizar_por para achar os elementos pelo código.')
+                chosen = next((index for index in shapes if columns[index][0].lower() == 'geom'), shapes[0])
+                plain = [index for index in range(len(columns)) if index not in shapes]
+                shape = f'ST_Force2D(q.c{chosen}{"::geometry" if spatial[columns[chosen][1]] == "geography" else ""})'
+                shape = f'CASE WHEN ST_SRID({shape}) IN (0, 4674) THEN {shape} ELSE ST_Transform({shape}, 4674) END'
+                if as_point:
+                    shape = f'ST_PointOnSurface({shape})'
+                elif simplify:
+                    shape = _simplified(shape, float(simplify))
+                start([(columns[index][0], TYPES.get(columns[index][1], 'text')) for index in plain])
+            names = ', '.join(f'c{index}' for index in range(len(columns)))
+            selection = ', '.join([f'q.c{index}' for index in plain] + [f'ST_AsBinary({shape})'])
+            with connection.cursor(name='bdgd_mapa') as cursor:
+                cursor.itersize = 2000
+                cursor.execute(f'SELECT {selection} FROM ({prepared}) AS q({names}) LIMIT {int(limit) + 1}')
+                for count, row in enumerate(cursor, 1):
+                    if count > limit:
+                        raise QueryFailed(f'O resultado passa de {limit} elementos. Agrupe (por exemplo, ST_Collect por alimentador), filtre, '
+                                          'ou mostre a tabela inteira com camada_completa.')
+                    if row[-1] is not None:
+                        add([_value(value) for value in row[:-1]], bytes(row[-1]))
+        except (QueryRejected, QueryFailed):
+            raise
+        except Exception as error:
+            if cancelled():
+                raise Cancelled() from None
+            raise self._explain(error, timeout) from None
+        finally:
+            finished.set()
+            self._end(connection)
+            connection.close()
+        return statement, sources
+
+    def whole_table(self, schema, name, condition=''):
+        """``(entry, rows)`` of a table to be drawn directly, after checking the filter."""
+        table = self.table(schema, name)
+        if table is None:
+            raise QueryFailed(f'A tabela {name} não existe em {schema}.')
+        entry = self._entries[schema][table.name.upper()]
+        if not entry.get('geometry') and not entry.get('references_ponnot'):
+            raise QueryFailed(f'{table.name} não tem geometria nem ponto de conexão (PN_CON) nesta base.')
+        if not condition:
+            return entry, table.rows
+        return entry, self.query(f'SELECT count(*) FROM {schema}.{table.name} WHERE {condition}').rows[0][0]
+
     def locate(self, schema, name, identifiers, limit=5000):
         """Find the elements with the given ``COD_ID`` values; see :class:`Places`."""
         table = self.table(schema, name)
@@ -434,6 +439,17 @@ class PostgresEngine:
             for identifier, wkb in rows:
                 found.setdefault(identifier, []).append(bytes(wkb))
         return Places('wkb', found)
+
+
+def _simplified(shape, tolerance):
+    """Fewer vertices; the network of a whole feeder also loses the repeated paths a small scale cannot show.
+
+    Snapping to a grid before joining keeps it connected, which dropping short
+    branches would not.
+    """
+    simple = f'ST_Simplify({shape}, {tolerance!r}, true)'
+    network = f'ST_LineMerge(ST_UnaryUnion(ST_SnapToGrid({simple}, {tolerance!r})))'
+    return f'CASE WHEN ST_Dimension({shape}) = 1 AND ST_NPoints({shape}) > 1000 THEN {network} ELSE {simple} END'
 
 
 def _message(error):

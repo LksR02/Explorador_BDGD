@@ -42,7 +42,7 @@ def header_value(value):
 
 class McpProtocol:
     def __init__(self, call_tool, version='0'):
-        """``call_tool(name, arguments) -> (text, is_error)`` runs in the caller's thread."""
+        """``call_tool(name, arguments) -> (text, is_error, image)`` runs in the caller's thread."""
         self._call_tool, self.version = call_tool, version
 
     @property
@@ -135,5 +135,8 @@ class McpProtocol:
         arguments = {} if arguments is None else arguments
         if name not in {item.name for item in external_definitions()} or not isinstance(arguments, dict):
             return None
-        text, error = self._call_tool(name, arguments)
-        return {'content': [{'type': 'text', 'text': text}], 'isError': bool(error)}
+        text, error, image = self._call_tool(name, arguments)
+        content = [{'type': 'text', 'text': text}]
+        if image:
+            content.append({'type': 'image', 'data': base64.b64encode(image[0]).decode('ascii'), 'mimeType': image[1]})
+        return {'content': content, 'isError': bool(error)}

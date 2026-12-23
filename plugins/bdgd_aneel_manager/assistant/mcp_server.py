@@ -187,4 +187,4 @@ class McpServer:
         except Exception:
             return 'A consulta foi interrompida ou falhou no QGIS. Tente novamente.', True
         self.on_call(name, arguments, outcome)
-        return outcome.text, outcome.error
+        return outcome.text, outcome.error, outcome.image

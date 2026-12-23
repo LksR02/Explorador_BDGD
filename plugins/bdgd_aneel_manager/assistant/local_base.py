@@ -28,7 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..storage import find_gdb, read_state
-from .dictionary import MUNICIPALITIES, domain_columns, domain_rows, domains, table_summary
+from .dictionary import ACTIVITIES, MUNICIPALITIES, domain_columns, domain_rows, domains, table_summary
+from .ibge import COLUMNS as ACTIVITY_COLUMNS
 from .sql_guard import COMMON_FUNCTIONS, QueryRejected, check_statement, qualifiers
 
 INDEX_VERSION = 1
@@ -464,7 +465,7 @@ class LocalEngine:
 
     dialect = 'sqlite'
 
-    def __init__(self, bases, municipalities=None, progress=lambda message, percent: None):
+    def __init__(self, bases, municipalities=None, progress=lambda message, percent: None, activities=()):
         if not bases:
             raise BaseError('Nenhuma base baixada.')
         self.bases, self.progress = {base.schema: base for base in bases}, progress
@@ -474,7 +475,7 @@ class LocalEngine:
         self._internal, self._read = False, set()
         self._connection = sqlite3.connect(':memory:', uri=True, check_same_thread=False, cached_statements=0)
         try:
-            self._references = self._load_references(municipalities or {})
+            self._references = self._load_references(municipalities or {}, activities)
             self._connection.execute('PRAGMA trusted_schema=OFF')
             self._connection.execute('PRAGMA temp_store=DEFAULT')
             self._register_functions()
@@ -491,7 +492,7 @@ class LocalEngine:
     def interrupt(self):
         self._connection.interrupt()
 
-    def _load_references(self, municipalities):
+    def _load_references(self, municipalities, activities):
         names = set()
         for code in domains():
             columns = domain_columns(code)
@@ -507,8 +508,10 @@ class LocalEngine:
             match = re.fullmatch(r'(.*) \((\w\w)\)', label)
             rows.append((code, match[1], match[2]) if match else (code, label, None))
         self._connection.executemany(f'INSERT INTO {MUNICIPALITIES} VALUES (?, ?, ?)', rows)
+        self._connection.execute(f'CREATE TABLE {ACTIVITIES} ({" TEXT, ".join(ACTIVITY_COLUMNS)} TEXT)')
+        self._connection.executemany(f'INSERT INTO {ACTIVITIES} VALUES (?, ?, ?, ?, ?)', activities)
         self._connection.commit()
-        return names | {MUNICIPALITIES}
+        return names | {MUNICIPALITIES, ACTIVITIES}
 
     def reference_end(self, schema):
         """Last day of the reference period, read from the geodatabase without preparing it."""
@@ -700,6 +703,19 @@ class LocalEngine:
         return QueryFailed(f'Erro no SQL: {message}')
 
     # ------------------------------------------------------------ map support
+    def whole_table(self, schema, name, condition=''):
+        """``(entry, rows)`` of a layer to be drawn from the geodatabase, after checking the filter."""
+        self.prepare(schema)
+        table = self.table(schema, name)
+        if table is None:
+            raise QueryFailed(f'A tabela {name} não existe em {schema}.')
+        if not table.geometry:
+            raise QueryFailed(f'{table.name} não tem geometria própria no arquivo. Use sql com localizar_por.')
+        entry = {'table': table.name, 'layer': table.source}
+        if not condition:
+            return entry, table.rows
+        return entry, self.query(f'SELECT count(*) FROM {schema}.{table.name} WHERE {condition}').rows[0][0]
+
     def locate(self, schema, name, identifiers, limit=5000):
         """Find the elements with the given ``COD_ID`` values; see :class:`Places`."""
         self.prepare(schema)

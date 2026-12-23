@@ -15,6 +15,8 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..ui_kit import SegmentedControl, StatusLine
+from .map_vocabulary import CARTO_KEY_PAGE
+from .panel_logic import EFFORTS
 from .providers import PROVIDERS, ModelInfo
 from .providers.catalog import LOCAL_URL, connected
 from .sign_in import USAGE_URL, ChatGPTAccount
@@ -56,13 +58,15 @@ class ConnectDialog(AssistantDialog):
         self.controller, self.task, self.key = controller, None, controller.provider_key or 'chatgpt'
         self.resize(700, 560)
         self.tabs = SegmentedControl([('IA do chat', 'Quem responde dentro do QGIS'),
-                                      ('Usar em outra IA', 'Consultar as bases a partir do Claude, do Codex e de outros programas')])
+                                      ('Usar em outra IA', 'Consultar as bases a partir do Claude, do Codex e de outros programas'),
+                                      ('Mapa base', 'Fundo dos mapas que a IA monta')])
         self.tabs.changed.connect(self._show_tab)
         self.body.addWidget(self.tabs)
         self.pages = QStackedWidget()
         self.body.addWidget(self.pages, 1)
         self.pages.addWidget(self._chat_page())
         self.pages.addWidget(self._external_page())
+        self.pages.addWidget(self._basemap_page())
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close.button(QDialogButtonBox.StandardButton.Close).setText('Fechar')
         close.rejected.connect(self.reject)
@@ -132,8 +136,8 @@ class ConnectDialog(AssistantDialog):
             self._access_form(form, spec)
         form.addWidget(self.status)
         form.addStretch(1)
-        form.addWidget(small(f'Suas perguntas e os trechos das bases usados nas respostas são enviados a: {spec.destination}. '
-                             'As credenciais ficam protegidas neste computador, fora dos projetos do QGIS.'))
+        form.addWidget(small(f'Suas perguntas, os trechos das bases usados nas respostas e, nos mapas, uma imagem da tela do mapa são enviados a: '
+                             f'{spec.destination}. As credenciais ficam protegidas neste computador, fora dos projetos do QGIS.'))
         layout.addWidget(panel)
 
     def _access_form(self, form, spec):
@@ -179,6 +183,21 @@ class ConnectDialog(AssistantDialog):
         self.models.completer().setFilterMode(Qt.MatchFlag.MatchContains)
         self.models.completer().setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
         form.addWidget(self.models)
+        self.effort_box = QWidget()
+        choice = QVBoxLayout(self.effort_box)
+        choice.setContentsMargins(0, 0, 0, 0)
+        choice.setSpacing(6)
+        choice.addWidget(QLabel('Nível de esforço'))
+        self.efforts = QComboBox()
+        choice.addWidget(self.efforts)
+        self.effort_tip = small('')
+        choice.addWidget(self.effort_tip)
+        self.efforts.currentIndexChanged.connect(lambda *_: self.effort_tip.setText(
+            f'{EFFORTS[self.efforts.currentData()][1]} Você também pode mudar no chat, a qualquer momento.' if self.efforts.currentData() else ''))
+        self.effort_box.hide()
+        form.addWidget(self.effort_box)
+        self._infos = {}
+        self.models.currentIndexChanged.connect(lambda *_: self._fill_efforts())
         row = QHBoxLayout()
         self.button = QPushButton('Usar esta IA')
         self.button.setObjectName('primaryAction')
@@ -202,6 +221,7 @@ class ConnectDialog(AssistantDialog):
             if key != self.key:
                 return
             self.task = None
+            self._infos = {model.id: model for model in models}
             self.models.clear()
             for model in models:
                 self.models.addItem(model.label, model.id)
@@ -223,13 +243,25 @@ class ConnectDialog(AssistantDialog):
 
         self.task = self.controller.list_models(key, loaded, failed)
 
+    def _fill_efforts(self):
+        """Levels of the model on screen, starting from the user's choice or the model's default."""
+        model = self._infos.get(self.models.currentData())
+        traits = model.traits if model else {}
+        self.efforts.clear()
+        for level in traits.get('efforts', ()):
+            self.efforts.addItem(EFFORTS[level][0] + (' (padrão do modelo)' if level == traits.get('effort') else ''), level)
+        wanted = self.efforts.findData(self.controller.value(f'esforco/{self.key}'))
+        self.efforts.setCurrentIndex(wanted if wanted >= 0 else max(0, self.efforts.findData(traits.get('effort'))))
+        self.effort_box.setVisible(self.efforts.count() > 0)
+
     def _use(self):
         text, index = self.models.currentText().strip(), self.models.currentIndex()
         if not text:
             self._tell('Escolha um modelo.', 'warning')
             return
         known = index >= 0 and self.models.itemText(index) == text
-        self.controller.use_model(self.key, ModelInfo(self.models.itemData(index) if known else text, text))
+        model = self._infos.get(self.models.itemData(index)) if known else None
+        self.controller.use_model(self.key, model or ModelInfo(text, text), self.efforts.currentData() if model and self.efforts.count() else None)
         self.accept()
 
     # -------------------------------------------------------------- actions
@@ -314,6 +346,45 @@ class ConnectDialog(AssistantDialog):
         self._cancel()
         super().done(result)
 
+    # -------------------------------------------------------------- base map
+    def _basemap_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(9)
+        text = QLabel('Os mapas da IA usam um fundo claro com os nomes das cidades, que não precisa de cadastro. Se você prefere o CARTO, cole aqui a '
+                      'sua chave: desde 2026 ele marca com “API key required” os mapas de quem não tem uma. A chave é gratuita para uso não comercial '
+                      'e chega por e-mail.')
+        text.setWordWrap(True)
+        layout.addWidget(text)
+        layout.addWidget(QLabel('Chave do CARTO (opcional)'))
+        self.carto = QLineEdit(self.controller.carto_key)
+        self.carto.setPlaceholderText('Vazio: fundo claro sem cadastro')
+        layout.addWidget(self.carto)
+        row = QHBoxLayout()
+        save = QPushButton('Salvar')
+        save.setObjectName('primaryAction')
+        row.addWidget(save)
+        row.addWidget(link_button('Pedir uma chave gratuita', lambda: open_page(CARTO_KEY_PAGE)))
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.carto_status = StatusLine('')
+        self.carto_status.hide()
+        layout.addWidget(self.carto_status)
+        layout.addStretch(1)
+        layout.addWidget(small('A chave fica protegida neste computador, mas o QGIS a guarda também no endereço da camada, dentro dos projetos que você '
+                               'salvar com esse mapa base.'))
+
+        def store():
+            key = self.carto.text().strip()
+            self.controller.set_carto_key(key)
+            self.carto_status.setText('Próximos mapas com o fundo do CARTO.' if key else 'Próximos mapas com o fundo claro sem cadastro.', 'success')
+            self.carto_status.show()
+
+        save.clicked.connect(store)
+        self.carto.returnPressed.connect(store)
+        return page
+
     # ---------------------------------------------------------- external AI
     def _external_page(self):
         page = QWidget()
@@ -351,8 +422,8 @@ class ConnectDialog(AssistantDialog):
         row.addWidget(link_button('Revogar acessos concedidos', self._renew))
         row.addStretch(1)
         layout.addLayout(row)
-        layout.addWidget(small('Como o chat, as outras IAs podem ler todas as bases, criar camadas no mapa e propor '
-                               'alterações na versão dev, que só são gravadas com a sua aprovação. Não acessam outros arquivos.'))
+        layout.addWidget(small('Como o chat, as outras IAs podem consultar todas as bases e montar mapas no QGIS. Não alteram os dados nem acessam '
+                               'outros arquivos.'))
         self._show_client()
         self._show_server()
         return page

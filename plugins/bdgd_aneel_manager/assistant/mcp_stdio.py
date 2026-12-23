@@ -8,6 +8,7 @@ only; it never imports QGIS.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import sys
 import threading
@@ -30,12 +31,12 @@ CLOSED = ('O QGIS não está aberto com o acesso de outras IAs ativado. Peça ao
 
 
 def forward(folder, name, arguments):
-    """Run a tool in QGIS and return ``(text, is_error)``."""
+    """Run a tool in QGIS and return ``(text, is_error, image)``."""
     try:
         url = json.loads((folder / STATE_FILE).read_text(encoding='utf-8'))['url']
         token = SecretStore(folder / 'credenciais').get(TOKEN_NAME)
         if not token or not url.startswith('http://127.0.0.1:'):
-            return CLOSED, True
+            return CLOSED, True, ()
         body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
             'name': name, 'arguments': arguments,
             '_meta': {PREFIX + 'protocolVersion': MODERN, PREFIX + 'clientCapabilities': {}}}}
@@ -46,9 +47,11 @@ def forward(folder, name, arguments):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # Never through a proxy.
         with opener.open(request, timeout=300) as response:
             result = json.loads(response.read().decode('utf-8'))['result']
-        return result['content'][0]['text'], bool(result.get('isError'))
+        picture = next((item for item in result['content'] if item.get('type') == 'image'), None)
+        image = (base64.b64decode(picture['data']), picture['mimeType']) if picture else ()
+        return result['content'][0]['text'], bool(result.get('isError')), image
     except (OSError, ValueError, KeyError, IndexError, urllib.error.URLError):
-        return CLOSED, True
+        return CLOSED, True, ()
 
 
 def serve(source, target, folder, version='0'):

@@ -9,13 +9,15 @@ from pathlib import Path
 
 from bdgd_aneel_manager.assistant import dictionary
 from bdgd_aneel_manager.assistant.all_bases import AllBases, _date
+from bdgd_aneel_manager.assistant.ibge import rows_of
 from bdgd_aneel_manager.assistant.local_base import (
-    BaseError, Cancelled, LocalEngine, QueryFailed, build_index, discover_bases,
+    Cancelled, LocalEngine, QueryFailed, build_index, discover_bases,
 )
 from bdgd_aneel_manager.assistant.postgres_base import POSTGRES_FUNCTIONS, PostgresBase, PostgresEngine
 from bdgd_aneel_manager.assistant.prompt import context
-from bdgd_aneel_manager.assistant.sql_guard import QueryRejected, check_change, check_statement, prepend_ctes
+from bdgd_aneel_manager.assistant.sql_guard import QueryRejected, check_statement, prepend_ctes
 from bdgd_aneel_manager.postgres_catalog import catalog_entries
+from bdgd_aneel_manager.assistant.tool_definitions import BY_NAME, validate
 from bdgd_aneel_manager.assistant.tools import Toolbox
 from bdgd_aneel_manager.assistant.workspace import Workspace
 from bdgd_aneel_manager.tests.bdgd_fixture import make_base, prepared_storage
@@ -170,7 +172,7 @@ class ManyBasesTests(unittest.TestCase):
     def test_each_query_goes_to_the_source_of_its_bases(self):
         class Imported:
             dialect, signature = 'postgres', ('x',)
-            bases = {schema: PostgresBase('D00', 2024, schema, schema.endswith('_dev')) for schema in ('d00_2024', 'd00_2024_dev')}
+            bases = {f'd00_{year}': PostgresBase('D00', year, f'd00_{year}') for year in (2023, 2024)}
 
             def query(self, sql, **_options):
                 return 'postgres'
@@ -183,8 +185,8 @@ class ManyBasesTests(unittest.TestCase):
 
         engine = AllBases(Imported(), LocalEngine(discover_bases(self.root)[:3], CITIES))
         self.addCleanup(engine.close)
-        self.assertEqual(list(engine.bases), ['d00_2024', 'd00_2024_dev', 'd01_2024', 'd02_2024'])
-        self.assertEqual(engine.query('SELECT 1 FROM d00_2024.ucbt_tab JOIN "d00_2024_dev".ctmt ON true'), 'postgres')
+        self.assertEqual(list(engine.bases), ['d00_2023', 'd00_2024', 'd01_2024', 'd02_2024'])
+        self.assertEqual(engine.query('SELECT 1 FROM d00_2024.ucbt_tab JOIN "d00_2023".ctmt ON true'), 'postgres')
         self.assertEqual(engine.query('SELECT count(*) FROM d01_2024.UCBT').rows, [[24]])
         with self.assertRaisesRegex(QueryRejected, 'mesma fonte'):
             engine.query('SELECT 1 FROM d00_2024.ctmt, d01_2024.CTMT')
@@ -193,7 +195,7 @@ class ManyBasesTests(unittest.TestCase):
         workspace = Workspace()
         workspace.activate(engine)
         text = context(workspace)
-        self.assertIn('PostgreSQL: d00: 2024 (todas com dev)', text)
+        self.assertIn('PostgreSQL: d00: 2023, 2024.', text)
         self.assertIn('arquivos locais: d01: 2024, d02: 2024', text)
 
 
@@ -258,20 +260,23 @@ class ToolTests(PreparedBases):
                 self.assertTrue(toolbox.call(name, arguments).error)
         self.assertTrue(toolbox.call('criar_grafico', {}, origin='mcp').error)
 
-    def test_map_receives_only_codes_present_in_the_result(self):
-        received = {}
+    def test_tools_that_need_the_map_say_so_without_it(self):
+        toolbox = self.toolbox('TESTE_RJ_2024')
+        for name, arguments in (('desenhar_camada', {'nome': 'x', 'sql': 'SELECT 1'}), ('compor_mapa', {'titulo': 'x'}), ('ver_mapa', {}), ('exportar_mapa', {})):
+            with self.subTest(name):
+                self.assertIn('mapa do QGIS não está disponível', toolbox.call(name, arguments).text)
 
-        class Services:
-            def show_on_map(self, engine, schema, table, stored, position, values, cancelled):
-                received.update(schema=schema, table=table.name, codes=[row[position] for row in stored.data.rows])
-                return {'name': values['titulo'], 'features': 2, 'missing': 0}
-
-        toolbox = self.toolbox('TESTE_RJ_2024', services=Services())
-        toolbox.call('consultar', {'sql': "SELECT COD_ID, POT_NOM FROM UNTRMT ORDER BY 1 LIMIT 2", 'objetivo': 'Dois transformadores'})
-        outcome = toolbox.call('mostrar_no_mapa', {'resultado': 'R1', 'tabela': 'UNTRMT', 'titulo': 'Transformadores'})
-        self.assertFalse(outcome.error, outcome.text)
-        self.assertEqual(received, {'schema': 'teste_rj_2024', 'table': 'UNTRMT', 'codes': ['TR-00000', 'TR-00001']})
-        self.assertTrue(toolbox.call('mostrar_no_mapa', {'resultado': 'R1', 'tabela': 'UNTRMT', 'titulo': 'x', 'coluna_codigo': 'Y'}).error)
+    def test_nested_arguments_are_checked_with_their_place(self):
+        toolbox = self.toolbox('TESTE_RJ_2024')
+        layer = {'nome': 'x', 'sql': 'SELECT 1'}
+        for style, expected in (({'tipo': 'bolhas'}, 'estilo.tipo deve ser um destes valores: unico'),
+                                ({'itens': [{'simbolo': {'kor': 1}}]}, 'estilo.itens[1].simbolo: kor. Opções: cor'),
+                                ({'tamanho_por': {'minimo': 1}}, 'Informe o argumento estilo.tamanho_por.campo'),
+                                ({'quantidade': 'muitas'}, 'estilo.quantidade tem tipo inválido'), ('azul', 'estilo deve ser um objeto')):
+            with self.subTest(expected):
+                self.assertIn(expected, toolbox.call('desenhar_camada', {**layer, 'estilo': style}).text)
+        clean = validate(BY_NAME['desenhar_camada'], {**layer, 'opacidade': '80', 'visivel': 'false', 'estilo': {'itens': [{'valor': 5}]}, 'dica': ''})
+        self.assertEqual((clean['opacidade'], clean['visivel'], clean['estilo']['itens'], 'dica' in clean), (80, False, [{'valor': '5'}], False))
 
 
 class DictionaryTests(unittest.TestCase):
@@ -404,30 +409,13 @@ class PostgresTests(unittest.TestCase):
             with self.subTest(sql), self.assertRaises(QueryRejected):
                 check_statement(sql, 'postgres', POSTGRES_FUNCTIONS)
 
-    def test_changes_are_limited_to_one_table_command(self):
-        for sql in ("UPDATE ctmt SET nome = upper(nome)", "INSERT INTO d.ctmt (cod_id) VALUES ('a')", 'CREATE TABLE x (a varchar(3) PRIMARY KEY, UNIQUE (a))',
-                    'CREATE INDEX ON ctmt (cod_id)', 'ALTER TABLE ctmt ADD COLUMN x int', 'CREATE TABLE x AS SELECT count(*) FROM ctmt', 'DROP TABLE x',
-                    "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2", 'WITH a AS (SELECT 1 b) DELETE FROM t USING a WHERE t.b = a.b'):
-            with self.subTest(sql):
-                check_change(sql, POSTGRES_FUNCTIONS)
-        for sql in ('SELECT 1', 'WITH a AS (SELECT 1) SELECT * FROM a', 'UPDATE t SET a = 1; DROP TABLE t', 'SET ROLE postgres', 'RESET ROLE',
-                    "UPDATE t SET a = pg_read_file('x')", 'CREATE FUNCTION f() RETURNS int AS $$x$$', 'DROP SCHEMA x CASCADE', 'GRANT ALL ON t TO x',
-                    "UPDATE t SET a = 1 FROM b JOIN c ON pg_sleep(1) IS NULL", 'CREATE ROLE x', 'DO $$ x $$', "COPY t TO 'x'", 'TRUNCATE t'):
-            with self.subTest(sql), self.assertRaises(QueryRejected):
-                check_change(sql, POSTGRES_FUNCTIONS)
-
-    def test_original_is_never_changed(self):
-        connection = FakeConnection(None)
-        engine = PostgresEngine('dsn', self.ENTRIES, CITIES, connect=lambda _: connection)
-        with self.assertRaisesRegex(QueryRejected, 'versão original'):
-            engine.change('enel_rj_2024', "UPDATE ctmt SET nome = 'x'", True)
-        self.assertEqual(connection.statements, [])
-
-    def test_catalog_tells_original_from_dev(self):
-        rows = [(schema, 'ctmt', 7, '', 'objectid', True) for schema in ('enel_rj_2024', 'enel_rj_2024_dev', 'enel_rj_2024_dev__importando')]
+    def test_catalog_ignores_the_copies_of_version_022(self):
+        rows = [(schema, 'ctmt', 7, '', 'objectid', True, False, '', protected) for schema, protected in (
+            ('enel_rj_2024', True), ('light_2023', False), ('enel_rj_2024_dev', False), ('enel_rj_2024__importando', False))]
         entries = catalog_entries(rows, [('enel_rj_2024', 'ctmt', 'ENEL_RJ', 2024, 'success', 9)])
-        self.assertEqual([(e['schema'], e['distributor'], e['year'], e['dev'], e['rows'], e['status']) for e in entries],
-                         [('enel_rj_2024', 'ENEL_RJ', 2024, False, 9, 'success'), ('enel_rj_2024_dev', 'ENEL_RJ', 2024, True, 7, 'success')])
+        self.assertEqual([(e['schema'], e['distributor'], e['year'], e['rows'], e['status'], e['protected']) for e in entries],
+                         [('enel_rj_2024', 'ENEL_RJ', 2024, 9, 'success', True),
+                          ('light_2023', 'LIGHT', 2023, 7, 'sem registro de importação', False)])
 
     def test_reference_tables_are_added_as_constants(self):
         sql, tokens = check_statement('WITH a AS (SELECT 1) SELECT * FROM a', 'postgres', POSTGRES_FUNCTIONS)
@@ -437,6 +425,17 @@ class PostgresTests(unittest.TestCase):
                    {'Node Type': 'Seq Scan', 'Schema': 'enel_rj_2024', 'Relation Name': 'ctmt'})
         executed = next(sql for sql in self.connection.statements if sql.startswith('WITH'))
         self.assertIn("tgrutar(cod_id, descr) AS (VALUES ('0', 'Não informado')", executed)
+
+    def test_activity_names_are_available_to_both_engines(self):
+        activities = rows_of([{'id': '1012101', 'descricao': 'ABATE DE AVES', 'classe': {'grupo': {'divisao': {
+            'descricao': 'FABRICAÇÃO DE PRODUTOS ALIMENTÍCIOS', 'secao': {'descricao': 'INDÚSTRIAS DE TRANSFORMAÇÃO'}}}}}])
+        self.assertEqual(activities, [('1012-1/01', '1012101', 'Abate de aves', 'Fabricação de produtos alimentícios', 'Indústrias de transformação')])
+        self.connection = FakeConnection({'Node Type': 'Seq Scan', 'Schema': 'enel_rj_2024', 'Relation Name': 'ctmt'})
+        PostgresEngine('dsn', self.ENTRIES, CITIES, connect=lambda _: self.connection, activities=activities).query('SELECT c.descr FROM ctmt JOIN cnaes c ON true')
+        self.assertTrue(any("cnaes(cod_id, numero, descr, divisao, setor) AS (VALUES ('1012-1/01'" in sql for sql in self.connection.statements))
+        local = LocalEngine([base for base in discover_bases(prepared_storage()) if base.year == 2024], CITIES, activities=activities)
+        self.addCleanup(local.close)
+        self.assertEqual(local.query("SELECT DESCR FROM CNAES WHERE NUMERO = '1012101'").rows, [['Abate de aves']])
 
 
 if __name__ == '__main__':

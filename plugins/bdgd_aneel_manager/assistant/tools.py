@@ -1,23 +1,24 @@
-"""Execution of the assistant's tools over the active bases."""
+"""Execution of the assistant's tools over the user's bases and the QGIS map."""
 from __future__ import annotations
 
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ..semantic_catalog import entity_code
 from .all_bases import SOURCES, period_warning
 from .dictionary import (
-    MUNICIPALITIES, domains, field_info, group_monthly, official_entity, source, table_summary,
+    ACTIVITIES, MUNICIPALITIES, domains, field_info, group_monthly, official_entity, source, table_summary,
 )
 from .local_base import BaseError, Cancelled, QueryFailed
+from .map_data import FOLDER, MAX_ELEMENTS, LayerData, from_query, from_rows
 from .prompt import DIALECTS
 from .sql_guard import QueryRejected
 from .tool_definitions import BY_NAME, InvalidArguments, validate
 
 MODEL_ROWS = 100
 MODEL_CHARACTERS = 14_000
-MAX_MAP_FEATURES = 5000
 MAX_LISTED, MAX_DETAILED = 120, 16
 
 CAUTIONS = (
@@ -45,13 +46,14 @@ class Outcome:
     text: str
     error: bool = False
     event: dict = field(default_factory=dict)
+    image: tuple = ()  # ``(bytes, type)``, for models that can see.
 
 
 class Toolbox:
-    """Runs tools; ``services`` supplies what needs the QGIS interface."""
+    """Runs tools; ``services`` supplies what needs the QGIS interface and ``storage`` the folder of the bases."""
 
-    def __init__(self, workspace, services=None):
-        self.workspace, self.services = workspace, services
+    def __init__(self, workspace, services=None, storage=None):
+        self.workspace, self.services, self._storage = workspace, services, storage
 
     def call(self, name, arguments, cancelled=lambda: False, origin='chat'):
         definition = BY_NAME.get(name)
@@ -72,8 +74,7 @@ class Toolbox:
         chosen = {schema: base for schema, base in bases.items() if wanted in base.distributor.upper()}
         rows = []
         for schema, base in list(chosen.items())[:MAX_LISTED]:
-            row = {'base': schema, 'distribuidora': base.distributor, 'ano': base.year, 'fonte': SOURCES[base.dialect],
-                   'versao': 'original' if base.dialect == 'sqlite' or not base.dev else 'dev, pode ser alterada com alterar_dev'}
+            row = {'base': schema, 'distribuidora': base.distributor, 'ano': base.year, 'fonte': SOURCES[base.dialect]}
             end = getattr(self.workspace.engine, 'other_periods', {}).get(schema)
             if end:
                 row['atencao'] = period_warning(schema, base, end)
@@ -107,7 +108,7 @@ class Toolbox:
             summary = table_summary(table.name)
             rows.append([table.name, summary['nome'], summary['descricao'], table.rows, table.geometry or 'sem geometria'])
         answer = {'base': schema, 'colunas': ['tabela', 'nome', 'descricao', 'registros', 'geometria'], 'tabelas': rows,
-                  'tabelas_de_codigos': sorted(domains()) + [MUNICIPALITIES]}
+                  'tabelas_de_codigos': sorted(domains()) + [MUNICIPALITIES, ACTIVITIES]}
         return Outcome(_json(answer), event={'kind': 'catalogue', 'label': f'Tabelas de {schema}'})
 
     def _descrever_tabela(self, values, cancelled, _origin):
@@ -131,7 +132,7 @@ class Toolbox:
             if meaning:
                 parts.append(re.sub(r'\b1º período\b', '1º ao último período', meaning) if len(members) > 1 else meaning)
             if references:
-                parts.append('códigos em ' + ' ou '.join(references) if references[0] in domains() or references[0] == MUNICIPALITIES
+                parts.append('códigos em ' + ' ou '.join(references) if references[0] in domains() or references[0] in (MUNICIPALITIES, ACTIVITIES)
                              else 'liga a ' + ' ou '.join(f'{item}.COD_ID' for item in references))
             if sample:
                 parts.append(_filling([row[positions[members[0]]] for row in sample]))
@@ -164,22 +165,6 @@ class Toolbox:
             answer['aviso'] = 'A consulta não encontrou linhas. Confira os filtros e os códigos antes de concluir.'
         return Outcome(_json(answer), event={'kind': 'query', 'result': stored})
 
-    def _alterar_dev(self, values, cancelled, origin):
-        if self.services is None:
-            raise BaseError('Alterações precisam do QGIS aberto para o usuário aprovar.')
-        schema, engine = self.workspace.dev_schema(values.get('base')), self.workspace.engine
-        change = lambda apply: engine.change(schema, values['sql'], apply, values['objetivo'], origin, cancelled=cancelled)  # noqa: E731
-        preview = change(False)
-        rows = preview.rows[0][0]
-        if not self.services.approve_change(schema, values['objetivo'], preview.sql, rows, origin):
-            return Outcome('O usuário não aprovou a alteração. Nada foi gravado. Não tente de novo sem que ele peça.', True,
-                           {'kind': 'declined', 'message': 'Você não aprovou. Nada foi gravado.'})
-        stored = self.workspace.store(change(True), values['objetivo'], origin)
-        self.services.refresh_layers(schema)
-        count = stored.data.rows[0][0]
-        text = f'Alteração gravada em {schema}' + ('.' if count is None else ': 1 linha.' if count == 1 else f': {count} linhas.')
-        return Outcome(text, event={'kind': 'change', 'result': stored, 'label': f'{values["objetivo"]} · gravado em {schema}'})
-
     # -------------------------------------------------------------- displays
     def _criar_grafico(self, values, _cancelled, _origin):
         from .charts import ChartError, chart_data
@@ -191,36 +176,101 @@ class Toolbox:
         note = f' Exibidos {chart.shown} de {chart.total} itens.' if chart.shown < chart.total else ''
         return Outcome(f'Gráfico exibido ao usuário.{note}', event={'kind': 'chart', 'chart': chart, 'result': stored})
 
-    def _mostrar_no_mapa(self, values, cancelled, origin):
+    # ------------------------------------------------------------------- map
+    def _map(self):
         if self.services is None:
             raise BaseError('O mapa do QGIS não está disponível nesta sessão.')
-        schema, engine = self.workspace.schema(values.get('base')), self.workspace.engine
-        stored = self.workspace.result(values['resultado'])
-        try:
-            position = stored.column(values.get('coluna_codigo', 'COD_ID'))
-        except KeyError:
-            raise BaseError(f'O resultado {stored.identifier} não tem a coluna {values.get("coluna_codigo", "COD_ID")}. '
-                            f'Colunas: {", ".join(stored.data.columns)}.') from None
-        if values.get('coluna_valor'):
-            try:
-                stored.column(values['coluna_valor'])
-            except KeyError:
-                raise BaseError(f'O resultado {stored.identifier} não tem a coluna {values["coluna_valor"]}.') from None
+        return self.services
+
+    @property
+    def folder(self):
+        """Where the layers and files of the assistant's maps are kept."""
+        return Path(self._storage() if self._storage else Path.home()) / FOLDER
+
+    def _desenhar_camada(self, values, cancelled, _origin):
+        services = self._map()
+        origins = [name for name in ('sql', 'resultado', 'camada_completa') if values.get(name)]
+        if len(origins) > 1:
+            raise BaseError(f'Use só uma origem de dados. Você informou {" e ".join(origins)}.')
+        if not values.get('camada') and not (origins and values.get('nome')):
+            raise BaseError('Para criar uma camada, informe nome e uma origem: sql, resultado ou camada_completa. Para mudar uma existente, informe '
+                            'camada.')
+        data = self._layer_data(values, cancelled) if origins else None
+        added = services.draw(values, data)
+        count = added['features']
+        text = (f'Camada {added["alias"]} “{added["name"]}” {"criada" if added["created"] else "atualizada"}: {count} '
+                f'{ {"Point": "pontos", "LineString": "linhas", "Polygon": "polígonos"}.get(added["kind"], "elementos")}.')
+        if data is not None and data.missing:
+            text += f' Códigos sem localização na base: {data.missing}.'
+        if data is not None and data.skipped:
+            text += f' {data.skipped} elementos de outro tipo de geometria ficaram de fora.'
+        if added['notes']:
+            text += ' ' + ' '.join(added['notes'])
+        if added['created'] and added['fields']:
+            text += f' Colunas: {", ".join(added["fields"][:40])}.'
+        event = {'kind': 'map', 'label': f'{added["name"]} · {count} no mapa' if added['created'] else f'{added["name"]} · ajustada',
+                 'name': added['name'], 'features': count, 'layer_id': added['layer_id'], 'created': added['created']}
+        if data is not None:
+            event['sources'] = data.sources
+        return Outcome(text, event=event)
+
+    def _layer_data(self, values, cancelled):
+        """Read the elements in this thread, before the map is touched."""
+        engine, name = self.workspace.require_engine(), values.get('nome') or values.get('camada')
+        options = {'simplify': float(values.get('simplificar_m', 0)), 'as_point': values.get('geometria') == 'ponto', 'cancelled': cancelled}
+        if values.get('camada_completa'):
+            return self._whole_table(values, cancelled)
+        place = values.get('localizar_por')
+        if values.get('sql'):
+            if not place and engine.has_geometry(values['sql']):
+                return from_query(engine, values['sql'], self.folder, name, **options)
+            stored = self.workspace.store(engine.query(values['sql'], max_rows=MAX_ELEMENTS, timeout=240, cancelled=cancelled), name)
+        else:
+            stored = self.workspace.result(values['resultado'])
+            shown = not place and any('(geometria)' in row for row in stored.data.rows[:20])
+            if shown and engine.has_geometry(stored.data.sql):  # Results keep numbers and texts only.
+                return from_query(engine, stored.data.sql, self.folder, name, **options)
+            if stored.data.truncated:
+                stored = self.workspace.store(engine.query(stored.data.sql, max_rows=MAX_ELEMENTS, timeout=240, cancelled=cancelled), name)
+        if not stored.data.rows:
+            raise BaseError('A consulta não encontrou linhas: não há o que desenhar.')
+        return from_rows(engine, self.workspace.schema, stored, place, self.folder, name, **options)
+
+    def _whole_table(self, values, cancelled):
+        base, _, table = str(values['camada_completa']).strip().strip('"').rpartition('.')
+        schema, engine = self.workspace.schema(base), self.workspace.engine
+        condition = values.get('filtro', '')
+        if '--' in condition or '/*' in condition or ';' in condition:
+            raise BaseError('Escreva o filtro sem comentários nem ponto e vírgula.')
         engine.prepare(schema, cancelled)
-        table = engine.table(schema, _table_name(values['tabela']))
-        if table is None:
-            raise BaseError(f'A tabela {values["tabela"]} não existe em {schema}.')
-        identifiers = [row[position] for row in stored.data.rows if row[position] is not None]
-        if not identifiers:
-            raise BaseError('O resultado não tem códigos para localizar no mapa.')
-        added = self.services.show_on_map(engine, schema, table, stored, position, values, cancelled)
-        text = f'Camada “{added["name"]}” adicionada ao mapa com {added["features"]} elementos.'
-        if added['missing']:
-            text += f' Códigos sem localização na base: {added["missing"]}.'
-        if len(identifiers) > MAX_MAP_FEATURES or stored.data.truncated:
-            text += f' O mapa mostra no máximo {MAX_MAP_FEATURES} elementos por vez.'
-        return Outcome(text, event={'kind': 'map', 'name': added['name'], 'features': added['features'],
-                                    'missing': added['missing'], 'layer_id': added.get('layer_id')})
+        entry, rows = engine.whole_table(schema, _table_name(table), condition)
+        if not rows:
+            raise BaseError('Nenhum elemento atende ao filtro.')
+        base_info, entry = engine.bases[schema], {**entry, 'condition': condition}
+        if base_info.dialect == 'sqlite':
+            entry['gdb'] = str(base_info.gdb)
+        statement = f'SELECT * FROM {schema}.{entry["table"]}' + (f' WHERE {condition}' if condition else '')
+        return LayerData(count=rows, sql=statement, sources=((base_info.name, _table_name(table)),), table=entry)
+
+    def _compor_mapa(self, values, _cancelled, _origin):
+        if not values:
+            raise BaseError('Informe o que mudar no mapa.')
+        done = self._map().compose(values)
+        text = f'Mapa atualizado: {done["layers"]} camadas' + (f', roteiro com {done["scenes"]} cenas' if done['scenes'] else '') + '.'
+        label = 'Roteiro do mapa pronto' if values.get('roteiro') else 'Mapa organizado'
+        return Outcome(' '.join([text, *done['notes']]), event={'kind': 'composition', 'label': label})
+
+    def _ver_mapa(self, values, _cancelled, _origin):
+        services = self._map()
+        state = services.describe()
+        image = services.snapshot() if values.get('imagem', True) else ()
+        return Outcome(_json(state), event={'kind': 'catalogue', 'label': 'Mapa conferido'}, image=image)
+
+    def _exportar_mapa(self, values, _cancelled, _origin):
+        done = self._map().export(values, self.folder)
+        pages = f' com {done["pages"]} páginas' if done['pages'] > 1 else ''
+        return Outcome(f'Arquivo salvo{pages}: {Path(done["path"]).name}. O usuário vê os botões para abrir o arquivo e editar o layout “{done["layout"]}”.',
+                       event={'kind': 'file', 'label': f'Mapa exportado: {Path(done["path"]).name}', 'path': done['path'], 'layout': done['layout']})
 
 
 def _table_name(value):

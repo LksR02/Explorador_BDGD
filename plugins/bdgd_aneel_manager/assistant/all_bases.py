@@ -69,11 +69,23 @@ class AllBases:
     def locate(self, schema, name, identifiers, limit=5000):
         return self._owner[schema].locate(schema, name, identifiers, limit)
 
-    def change(self, schema, *arguments, **options):
-        return self._owner[schema].change(schema, *arguments, **options)
-
     def query(self, sql, **options):
         return self._source(sql).query(sql, **options)
+
+    def features(self, sql, *arguments, **options):
+        """Rows with geometry; only PostgreSQL calculates geometries in SQL."""
+        source = self._source(sql)
+        if not hasattr(source, 'features'):
+            raise QueryRejected('Bases abertas do arquivo não têm geometria no SQL. Devolva o código do elemento e use localizar_por, ou as '
+                                'colunas LON e LAT das tabelas de pontos.')
+        return source.features(sql, *arguments, **options)
+
+    def has_geometry(self, sql):
+        """Whether the source of a query can return geometries."""
+        return hasattr(self._source(sql), 'features')
+
+    def whole_table(self, schema, *arguments):
+        return self._owner[schema].whole_table(schema, *arguments)
 
     def _source(self, sql):
         if len(self.engines) == 1:
@@ -112,14 +124,8 @@ def period_warning(schema, base, end):
 
 
 def summary(bases):
-    """``chesp: 2019, 2020 (com dev: 2020)`` for each distributor."""
+    """``chesp: 2019, 2020`` for each distributor."""
     groups = {}
     for schema, base in sorted(bases.items(), key=lambda item: (item[1].distributor, item[1].year)):
-        prefix = schema[:schema.index(f'_{base.year}')]
-        years, copies = groups.setdefault(prefix, ([], []))
-        (copies if getattr(base, 'dev', False) else years).append(str(base.year))
-    parts = []
-    for prefix, (years, copies) in groups.items():
-        dev = '' if not copies else ' (todas com dev)' if copies == years else f' (dev: {", ".join(copies)})'
-        parts.append(f'{prefix}: {", ".join(years)}{dev}')
-    return short_list(parts, 60)
+        groups.setdefault(schema[:schema.index(f'_{base.year}')], []).append(str(base.year))
+    return short_list([f'{prefix}: {", ".join(years)}' for prefix, years in groups.items()], 60)

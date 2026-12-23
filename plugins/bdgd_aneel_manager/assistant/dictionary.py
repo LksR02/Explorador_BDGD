@@ -25,7 +25,8 @@ HISTORICAL_FIELDS = {
     'LON': ('Longitude em graus (SIRGAS 2000), calculada pelo plugin a partir da geometria', ()),
     'LAT': ('Latitude em graus (SIRGAS 2000), calculada pelo plugin a partir da geometria', ()),
 }
-MUNICIPALITIES = 'MUNICIPIOS'
+MUNICIPALITIES, ACTIVITIES = 'MUNICIPIOS', 'CNAES'  # Names from IBGE for codes the BDGD does not explain.
+_IBGE = {'MUN': [MUNICIPALITIES], 'CNAE': [ACTIVITIES]}
 MONTHLY = re.compile(r'^(.*?)_?(\d{2})$')
 
 
@@ -70,13 +71,11 @@ def field_info(entity, field):
     for name, (text, reference) in (official.get('campos') or {}).items():
         if name.upper() == upper:
             references = [reference] if isinstance(reference, str) else list(reference or [])
-            if upper == 'MUN':
-                references = [MUNICIPALITIES]
-            return text, references
+            return text, _IBGE.get(upper, references)
     if upper in HISTORICAL_FIELDS:
         text, references = HISTORICAL_FIELDS[upper]
         return text, list(references)
-    return FIELD_ALIASES.get(upper, ''), [MUNICIPALITIES] if upper == 'MUN' else []
+    return FIELD_ALIASES.get(upper, ''), _IBGE.get(upper, [])
 
 
 def domain_rows(code):

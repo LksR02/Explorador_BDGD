@@ -29,7 +29,7 @@ CLASSES = {'sql': 'SELECT CLAS_SUB AS classe, count(DISTINCT COD_ID) AS unidades
            'objetivo': 'Unidades por classe'}
 CHART = {'resultado': 'R1', 'tipo': 'barras_horizontais', 'eixo_x': 'classe', 'valores': ['unidades'], 'titulo': 'Unidades por classe'}
 TOP = {'sql': 'SELECT UNI_TR_MT AS COD_ID, count(*) AS n FROM teste_rj_2024.UCBT GROUP BY 1', 'objetivo': 'Consumidores por transformador'}
-LAYER = {'resultado': 'R2', 'tabela': 'UNTRMT', 'base': 'teste_rj_2024', 'titulo': 'Transformadores', 'coluna_valor': 'n'}
+LAYER = {'nome': 'Transformadores', 'resultado': 'R2', 'localizar_por': {'tabela': 'UNTRMT'}, 'estilo': {'tamanho_por': {'campo': 'n'}}}
 
 
 def texts(widget, kind=QLabel):
@@ -47,6 +47,7 @@ class PanelCase(QgisCase):
         self.addCleanup(quick.stop)
         QSettings().setValue(STORAGE_SETTING, str(self.storage or prepared_storage()))
         self.interface = Interface()
+        self.addCleanup(self.interface.close)
         self.controller = AssistantController(self.interface, 'teste', self.folder)
         self.addCleanup(self.controller.shutdown)
         self.downloads = []
@@ -89,7 +90,7 @@ class ConversationTests(PanelCase):
     def test_answer_brings_its_evidence_and_is_kept(self):
         service = self.start(
             chat_answer('', [('a', 'consultar', CLASSES)]), chat_answer('', [('b', 'criar_grafico', CHART)]),
-            chat_answer('', [('c', 'consultar', TOP)]), chat_answer('', [('d', 'mostrar_no_mapa', LAYER)]),
+            chat_answer('', [('c', 'consultar', TOP)]), chat_answer('', [('d', 'desenhar_camada', LAYER)]),
             chat_answer('São **240** unidades.'))
         self.addCleanup(QgsProject.instance().clear)
         self.ask('Quantas unidades existem?')
@@ -98,6 +99,7 @@ class ConversationTests(PanelCase):
             page = self.dock.scroll.widget()
             self.assertIn('Quantas unidades existem?', texts(page))
             self.assertIn('Fontes: TESTE RJ 2024 · UCBT (ANEEL)', texts(page))
+            self.assertTrue(self.controller.conversation.exchanges[0].mapped)
             self.assertEqual(len(page.findChildren(ChartView)), 1)
             evidence = next(item for item in page.findChildren(CollapsibleSection) if item.button.text() == 'Dados e SQL (2)')
             self.assertEqual(page.findChildren(ResultView), [])  # Built only when opened.
@@ -112,7 +114,7 @@ class ConversationTests(PanelCase):
 
     def test_new_layer_can_be_found_until_it_is_removed(self):
         self.start(chat_answer('', [('a', 'consultar', TOP)]),
-                   chat_answer('', [('b', 'mostrar_no_mapa', {**LAYER, 'resultado': 'R1'})]), chat_answer('Pronto.'))
+                   chat_answer('', [('b', 'desenhar_camada', {**LAYER, 'resultado': 'R1'})]), chat_answer('Pronto.'))
         self.addCleanup(QgsProject.instance().clear)
         self.ask('Mostre os transformadores.')
         button = next(item for item in self.dock.findChildren(QToolButton) if item.text() == 'Ver no mapa')
@@ -256,6 +258,52 @@ class ConnectTests(PanelCase):
             dialog._use()
         self.assertEqual((self.controller.provider_key, self.controller.model), ('claude', 'claude-opus-5-6'))
         self.assertNotIn(b'certa', b''.join(path.read_bytes() for path in self.folder.rglob('*') if path.is_file()))
+
+    def test_effort_is_chosen_with_the_model_and_changed_in_the_chat(self):
+        self.controller.save_credential('claude', {'key': 'k'})
+        service = self.service(CLAUDE_MODELS, CLAUDE_MODELS)
+        with patch('bdgd_aneel_manager.assistant.providers.anthropic.API', service.url):
+            dialog = self.dialog('claude')
+            self.wait(lambda: dialog.task is None and dialog.button.isEnabled())
+            self.assertEqual([dialog.efforts.itemText(i) for i in range(dialog.efforts.count())], ['Baixo', 'Médio (padrão do modelo)', 'Alto', 'Máximo'])
+            self.assertEqual(dialog.efforts.currentData(), 'medium')
+            dialog.models.setCurrentIndex(1)  # Claude Haiku 4.5 has no levels.
+            self.assertFalse(dialog.effort_box.isVisibleTo(dialog))
+            dialog.models.setCurrentIndex(0)
+            dialog.efforts.setCurrentIndex(2)
+            dialog._use()
+            self.assertEqual((self.controller.effort, self.controller.efforts), ('high', ['low', 'medium', 'high', 'max']))
+            composer = self.dock.composer
+            self.assertEqual((composer.effort.text(), composer.effort.isVisibleTo(self.dock)), ('Esforço: Alto ▾', True))
+            composer.effort.menu().actions()[0].trigger()
+            self.assertEqual((self.controller.effort, composer.effort.text()), ('low', 'Esforço: Baixo ▾'))
+            again = self.dialog('claude')
+            self.wait(lambda: again.task is None and again.button.isEnabled())
+            self.assertEqual(again.efforts.currentData(), 'low')  # Both places show the same choice.
+        self.controller.use_model('claude', ModelInfo('sem-niveis', 'Outro'))
+        self.assertEqual((self.controller.effort, composer.effort.isVisibleTo(self.dock)), ('', False))
+
+    def test_levels_of_a_model_chosen_in_an_earlier_version_are_fetched_once(self):
+        self.controller.save_credential('claude', {'key': 'k'})
+        for name, value in (('ia', 'claude'), ('modelo/claude', 'claude-opus-5-6'), ('modelo_nome/claude', 'Opus')):
+            self.controller.set_value(name, value)
+        service = self.service(CLAUDE_MODELS)
+        with patch('bdgd_aneel_manager.assistant.providers.anthropic.API', service.url):
+            self.controller._complete_model()
+            self.wait(lambda: self.controller.efforts)
+            self.controller._complete_model()
+            self.settle()
+        self.assertEqual((len(service.requests), self.controller.traits['vision']), (1, True))
+
+    def test_key_for_the_base_map_is_optional_and_protected(self):
+        dialog = self.dialog('chatgpt')
+        dialog.carto.setText('chave-carto')
+        dialog.carto.returnPressed.emit()
+        self.assertEqual((self.controller.carto_key, self.controller.map.carto_key()), ('chave-carto', 'chave-carto'))
+        self.assertNotIn(b'chave-carto', b''.join(path.read_bytes() for path in self.folder.rglob('*') if path.is_file()))
+        dialog.carto.clear()
+        dialog.carto.returnPressed.emit()
+        self.assertEqual(self.controller.carto_key, '')
 
     def test_waiting_for_the_browser_can_be_cancelled(self):
         self.controller.store.set(ChatGPTAccount.RECORD, {'client_id': 'c', 'subject': 's', 'email': 'pessoa@exemplo.com',

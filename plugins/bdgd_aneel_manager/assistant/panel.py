@@ -1,7 +1,5 @@
-"""Chat panel docked in the QGIS window."""
+"""Chat panel made of plain Qt widgets, for QGIS without the browser engine used by ``web_panel``."""
 from __future__ import annotations
-
-import re
 
 from qgis.PyQt.QtCore import Qt, QTime, QTimer
 from qgis.PyQt.QtWidgets import (
@@ -9,38 +7,14 @@ from qgis.PyQt.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from .all_bases import SOURCES, period_warning, summary
+from .all_bases import SOURCES, summary
 from .dialogs import ConnectDialog, open_page
 from .local_base import Cancelled
+from .panel_logic import DISCLAIMER, failure, suggestions, warnings_of
 from .providers import PROVIDERS
 from .sign_in import USAGE_URL
 from .style import PANEL_STYLE
 from .widgets import Answer, Composer, Notice, Question, Suggestion, link_button, small
-
-DISCLAIMER = 'Respostas geradas por IA podem conter erros. Confira os dados e o SQL.'
-
-
-def suggestions(engine):
-    """First questions that the user's bases can really answer."""
-    originals = [(base.distributor, base.year, schema) for schema, base in engine.bases.items() if not getattr(base, 'dev', False)]
-    if not originals:
-        return []
-    distributor, year, schema = max(originals, key=lambda item: item[1])
-    tables = {re.sub('_TAB$', '', table.name.upper()) for table in engine.tables(schema)} or {'UCBT', 'UNTRMT', 'UGBT', 'CTMT'}
-    years, where = sorted({y for name, y, _ in originals if name == distributor}), f'{distributor.replace("_", " ")} em {year}'
-    texts = []
-    if 'UCBT' in tables:
-        if len(years) > 1:
-            texts.append(f'Como a {distributor.replace("_", " ")} mudou de {years[0]} a {years[-1]}?')
-        others = sorted({name for name, y, _ in originals if y == year and name != distributor})
-        if others:
-            texts.append(f'Compare o consumo residencial de {distributor} e {others[0]} em {year}.'.replace('_', ' '))
-        texts.append(f'Quantas unidades consumidoras ativas existem em cada classe na {where}?')
-    if {'UNTRMT', 'UCBT'} <= tables:
-        texts.append(f'Mostre no mapa os vinte transformadores com mais consumidores da {where}.')
-    if {'UGBT', 'CTMT'} <= tables:
-        texts.append(f'Quais alimentadores têm mais geração distribuída na {where}?')
-    return texts[:4] or [f'Quais tabelas a base {where} tem e o que elas representam?']
 
 
 class AssistantDock(QDockWidget):
@@ -148,6 +122,7 @@ class AssistantDock(QDockWidget):
         self.composer.asked.connect(self.ask)
         self.composer.stopped.connect(self.stop)
         self.composer.modeChanged.connect(lambda mode: self.controller.set_value('modo', mode))
+        self.composer.effortChanged.connect(self.controller.set_effort)
         layout.addWidget(self.composer)
         row = QHBoxLayout()
         row.setSpacing(2)
@@ -193,8 +168,7 @@ class AssistantDock(QDockWidget):
         self.bases_button.setText(names[0] if len(names) == 1 else f'{len(names)} bases' if names else 'Baixar base')
         lines = [f'{SOURCES[dialect]}: ' + summary({schema: base for schema, base in bases.items() if base.dialect == dialect})
                  for dialect in dict.fromkeys(base.dialect for base in bases.values())]
-        self.wrong_periods = [period_warning(schema, bases[schema], end) for schema, end in getattr(engine, 'other_periods', {}).items()
-                              if not getattr(bases[schema], 'dev', False)]
+        self.wrong_periods = warnings_of(engine)
         lines += [f'Atenção: {text}.' for text in self.wrong_periods]
         if self.controller.database_problem:
             lines.append(f'PostgreSQL indisponível: {self.controller.database_problem}')
@@ -209,6 +183,7 @@ class AssistantDock(QDockWidget):
             button.style().polish(button)
         self.composer.edit.setPlaceholderText('Pergunte sobre as suas bases…' if self.ready else
                                               'Baixe uma base e conecte a IA para começar')
+        self.composer.show_efforts(self.controller.efforts, self.controller.effort, self.controller.traits.get('effort', ''))
         for widget in (self.plan_label, self.plan_link):
             widget.setVisible(key == 'chatgpt')
         if not self.controller.conversation.exchanges and self.task is None:
@@ -312,7 +287,7 @@ class AssistantDock(QDockWidget):
                                     'esses dados como se fossem do ano publicado.'))
         if engine is not None and connected:
             layout.addWidget(small('Para começar:'))
-            for question in suggestions(engine):
+            for question, _is_map in suggestions(engine):
                 button = Suggestion(question)
                 button.clicked.connect(lambda _=False, value=question: self.ask(value))
                 layout.addWidget(button)
@@ -333,6 +308,9 @@ class AssistantDock(QDockWidget):
         if QMessageBox.question(self.window(), 'Excluir conversa', 'Excluir esta conversa do computador? Não é possível desfazer.') \
                 == QMessageBox.StandardButton.Yes:
             self.controller.delete_conversation()
+
+    def release(self):
+        """Same interface as the page, which has an engine to stop."""
 
     def _show_layer(self, identifier):
         if not self.controller.map.zoom_to(identifier):
@@ -383,25 +361,14 @@ class AssistantDock(QDockWidget):
         QTimer.singleShot(0, lambda: self.composer.edit.setFocus() if self.isActiveWindow() else None)
 
     def _question_failed(self, text, error):
-        answer, kind = self._finished(), getattr(error, 'kind', '')
+        answer = self._finished()
         if answer is None:
             return
-        if kind == 'cancelled' or isinstance(error, Cancelled):
-            answer.fail('', 'Interrompido.', 'info', [('Perguntar de novo', lambda: self._ask_again(text))])
-            return
-        retry, reconnect = ('Tentar novamente', lambda: self._ask_again(text)), ('Conectar IA', self.connect_ai)
         spec = PROVIDERS.get(self.controller.provider_key or self.controller.value('ia'))
-        titles = {
-            'limit': ('Limite de uso atingido', [('Gerenciar uso', lambda: open_page(USAGE_URL)), ('Trocar de IA', self.connect_ai)]),
-            'billing': ('Conta de IA sem créditos', [('Ver a conta', lambda: open_page(spec.link)), ('Trocar de IA', self.connect_ai)]
-                        if spec and spec.link else [('Trocar de IA', self.connect_ai)]),
-            'auth': ('Conecte a IA novamente', [reconnect]), 'permission': ('Sem permissão', [reconnect]),
-            'model': ('Modelo indisponível', [('Escolher modelo', self.connect_ai)]),
-            'context': ('Conversa longa demais', [('Nova conversa', self.new_conversation)]),
-            'refusal': ('Pergunta não respondida', []), 'rate': ('Aguarde um instante', [retry]), 'busy': ('Serviço ocupado', [retry]),
-        }
-        title, actions = titles.get(kind, ('Não foi possível responder', [retry]))
-        answer.fail(title, str(error), 'warning' if kind in ('rate', 'busy', 'limit', 'context', 'refusal') else 'danger', actions)
+        run = {'repetir': lambda: self._ask_again(text), 'conectar': self.connect_ai, 'uso': lambda: open_page(USAGE_URL),
+               'conta': lambda: open_page(spec.link), 'nova': self.new_conversation}
+        title, message, tone, actions = failure(error, self.controller)
+        answer.fail(title, message, tone, [(caption, run[action]) for caption, action in actions])
 
     def _ask_again(self, text):
         """Replace the failed attempt instead of repeating the question on screen."""

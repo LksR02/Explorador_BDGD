@@ -413,7 +413,8 @@ class ManagedDatabase:
         if not (self.root / 'state.json').exists():
             return None
         state = self._load_state()
-        return {'data': state['data'], 'previous': state.get('previous_data', ''), 'legacy': state['legacy']}
+        return {'data': state['data'], 'previous': state.get('previous_data', ''), 'legacy': state['legacy'],
+                **{key: state[key] for key in ('host', 'port', 'database', 'username')}}
 
     def move(self, folder):
         """Take the databases to another folder; the current one is used until the copy is proved good."""
@@ -577,6 +578,7 @@ class ManagedDatabase:
         if self._sql("SELECT 1 FROM pg_database WHERE datname='bdgd'", 'postgres') != '1':
             self._sql('CREATE DATABASE bdgd', 'postgres')
         self._sql('CREATE EXTENSION IF NOT EXISTS postgis')
+        self._sql('CREATE EXTENSION IF NOT EXISTS unaccent SCHEMA public')  # The server's own rules do not know accented capitals.
         self._sql('SELECT PostGIS_Version()')
         self._sql('''CREATE SCHEMA IF NOT EXISTS bdgd_admin;
           CREATE TABLE IF NOT EXISTS bdgd_admin.import_log (

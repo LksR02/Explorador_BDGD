@@ -67,6 +67,10 @@ GEOMETRY_FUNCTIONS = frozenset('''
     st_convexhull st_geomfromtext st_geogfromtext st_astext st_asgeojson st_geometrytype st_isempty st_isvalid
     st_startpoint st_endpoint st_lineinterpolatepoint st_npoints st_numgeometries st_geometryn st_simplify
     st_makevalid st_hexagongrid st_squaregrid geography geometry
+    st_linemerge st_simplifypreservetopology st_snaptogrid st_unaryunion st_multi st_dump st_collectionextract st_force2d
+    st_clusterdbscan st_clusterkmeans st_concavehull st_voronoipolygons st_boundary st_exteriorring st_makeline st_makepolygon
+    st_linelocatepoint st_linesubstring st_closestpoint st_shortestline st_azimuth st_segmentize st_offsetcurve st_expand
+    st_chaikinsmoothing st_minimumboundingcircle st_dimension st_isclosed st_buildarea st_polygonize st_subdivide st_split st_node
 '''.split())
 
 
@@ -152,48 +156,8 @@ def check_statement(sql, dialect='sqlite', functions=COMMON_FUNCTIONS):
     tokens = _single(sql, dialect)
     if tokens[0].kind != 'word' or tokens[0].text.lower() not in ('select', 'with'):
         raise QueryRejected('Somente consultas de leitura são permitidas: comece com SELECT ou WITH.')
-    _check_words(tokens, functions, WRITE_WORDS, cte_names(tokens))
+    _check_words(tokens, functions, cte_names(tokens))
     return _statement(sql, tokens), tokens
-
-
-# Tables may be changed in a dev copy; everything else in WRITE_WORDS stays forbidden there.
-CHANGE_WORDS = frozenset('insert update delete set do into create alter drop add'.split())
-CHANGES = (('insert',), ('update',), ('delete',), ('with',), ('create', 'table'), ('create', 'index'), ('create', 'unique', 'index'),
-           ('alter', 'table'), ('drop', 'table'), ('drop', 'index'))
-KEY_WORDS = frozenset('key unique gist btree conflict include columns values'.split())
-
-
-def check_change(sql, functions):
-    """Accept one PostgreSQL statement that changes tables; returns ``(sql, tokens)``.
-
-    What the statement can reach is limited by the database role it runs under;
-    this check keeps it to tables and gives errors the model can act on.
-    """
-    tokens = _single(sql, 'postgres')
-    words = tuple(token.text.lower() for token in tokens[:3])
-    if not any(words[:len(start)] == start for start in CHANGES):
-        raise QueryRejected('Use INSERT, UPDATE, DELETE, CREATE TABLE, CREATE INDEX, ALTER TABLE, DROP TABLE ou DROP INDEX. Para '
-                            'ler dados, use consultar.')
-    if words[0] == 'with' and not {'insert', 'update', 'delete'} & {token.text.lower() for token in tokens if token.kind == 'word'}:
-        raise QueryRejected('Este comando só lê dados: use consultar.')
-    names = cte_names(tokens) | _table_names(tokens, indexing='index' in words[1:3])
-    _check_words(tokens, functions, WRITE_WORDS - CHANGE_WORDS, names, KEY_WORDS)
-    return _statement(sql, tokens), tokens
-
-
-def _table_names(tokens, indexing):
-    """Indexes of table names, which may be followed by a list of columns."""
-    markers, names = {'into', 'table', 'references'} | ({'on'} if indexing else set()), set()
-    for index, token in enumerate(tokens):
-        if token.kind != 'word' or token.text.lower() not in markers:
-            continue
-        position = index + 1
-        while position < len(tokens) and tokens[position].text.lower() in ('if', 'not', 'exists', 'only'):
-            position += 1
-        if position + 2 < len(tokens) and tokens[position + 1].text == '.':
-            position += 2
-        names.add(position)
-    return names
 
 
 def _single(sql, dialect):
@@ -218,7 +182,7 @@ def _statement(sql, tokens):
     return sql[:tokens[-1].position + len(tokens[-1].text)]
 
 
-def _check_words(tokens, functions, forbidden, names, extra=frozenset()):
+def _check_words(tokens, functions, names):
     """Refuse functions outside the list and commands outside the task."""
     for index, token in enumerate(tokens):
         if index in names:
@@ -229,10 +193,10 @@ def _check_words(tokens, functions, forbidden, names, extra=frozenset()):
         called = following is not None and following.kind == 'symbol' and following.text == '('
         if token.kind == 'word':
             word = token.text.lower()
-            if called and word not in SYNTAX_WORDS and word not in extra:
+            if called and word not in SYNTAX_WORDS:
                 if qualified or word not in functions:
                     raise QueryRejected(f'A função “{token.text}” não está disponível nesta ferramenta.')
-            elif word in forbidden and not qualified and not called:
+            elif word in WRITE_WORDS and not qualified and not called:
                 aliased = previous is not None and previous.text.lower() == 'as'
                 if not aliased:
                     raise QueryRejected(f'O comando “{token.text.upper()}” não é permitido aqui.')

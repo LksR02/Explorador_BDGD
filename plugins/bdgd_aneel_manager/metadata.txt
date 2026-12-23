@@ -1,12 +1,12 @@
 [general]
 name=Explorador BDGD
 description=Explica, organiza e analisa bases BDGD da ANEEL e responde perguntas sobre elas com a IA que você já usa.
-version=0.22.0
+version=0.23.0
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 author=Lucas Aragão
 category=Database
-about= Gerenciador de bases da ANEEL (BDGD), traduz entidades e campos para nomes acessíveis, organiza camadas por tema e explora resultados analíticos. O Assistente BDGD responde perguntas em português exclusivamente sobre as bases ativas, somente para leitura, com ChatGPT, Claude, Gemini, OpenRouter ou um modelo local, e oferece um servidor MCP para outros programas de IA.
+about= Gerenciador de bases da ANEEL (BDGD), traduz entidades e campos para nomes acessíveis, organiza camadas por tema e explora resultados analíticos. O Assistente BDGD responde perguntas em português exclusivamente sobre as suas bases, somente para leitura, e monta mapas com legenda, roteiro em cenas e PDF, com ChatGPT, Claude, Gemini, OpenRouter ou um modelo local. Oferece também um servidor MCP para outros programas de IA.
 icon=icon.svg
 experimental=True
 deprecated=False

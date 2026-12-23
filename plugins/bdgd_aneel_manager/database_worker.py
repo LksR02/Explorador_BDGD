@@ -60,7 +60,7 @@ class MoveThread(QThread):
 
 
 class ImportThread(QThread):
-    """Imports downloaded bases, or creates a dev copy again when ``gdb`` is None."""
+    """Imports downloaded bases into PostgreSQL."""
     progress = pyqtSignal(str, int)
     succeeded = pyqtSignal(list)
     failed = pyqtSignal(str)
@@ -75,13 +75,37 @@ class ImportThread(QThread):
         try:
             importer = PostgresImporter(self.connection_info, self.progress.emit, self.isInterruptionRequested)
             for name, gdb in self.bases:
-                results.append(importer.reset_dev(name) if gdb is None else importer.import_base(name, gdb))
+                results.append(importer.import_base(name, gdb))
             self.succeeded.emit(results)
         except ImportFailed as error:
             done = f" Já concluídas: {len(results)}." if results else ""
             self.failed.emit(str(error) + done)
         except Exception:
             self.failed.emit("A importação falhou de forma inesperada. Nada foi alterado na base.")
+
+    def shutdown(self):
+        self.requestInterruption()
+        self.wait()
+
+
+class CopiesThread(QThread):
+    """Deletes the dev copies left by version 0.22."""
+    progress = pyqtSignal(str, int)
+    succeeded = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, connection_info):
+        super().__init__(QgsApplication.instance())
+        self.connection_info = connection_info
+        QgsApplication.instance().aboutToQuit.connect(self.shutdown)
+
+    def run(self):
+        try:
+            self.succeeded.emit(PostgresImporter(self.connection_info, self.progress.emit, self.isInterruptionRequested).delete_copies())
+        except ImportFailed as error:
+            self.failed.emit(str(error))
+        except Exception:
+            self.failed.emit("As cópias não foram apagadas. As bases não foram alteradas.")
 
     def shutdown(self):
         self.requestInterruption()

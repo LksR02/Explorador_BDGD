@@ -68,22 +68,6 @@ class Workspace:
         raise BaseError(f'A base {name} não foi baixada nem importada. Disponíveis: {short_list(engine.bases)}. O usuário pode baixar '
                         'outras no catálogo do Explorador BDGD.')
 
-    def dev_schema(self, name=None):
-        """Resolve the dev copy to change; the original is never an answer."""
-        bases = self.require_engine().bases
-        copies = [schema for schema, base in bases.items() if getattr(base, 'dev', False)]
-        if not copies:
-            raise BaseError('Não há versão dev. Só bases importadas para o PostgreSQL têm uma: o usuário pode importar a base no '
-                            'complemento.')
-        if name:
-            schema = self.schema(name)
-            if schema in copies:
-                return schema
-            raise BaseError(f'{schema} não pode ser alterada. Versões dev: {short_list(copies)}.')
-        if len(copies) > 1:
-            raise BaseError(f'Informe a base. Versões dev: {short_list(copies)}.')
-        return copies[0]
-
     def run(self, sql, purpose, cancelled=lambda: False, origin='chat'):
         return self.store(self.require_engine().query(sql, max_rows=MAX_ROWS, cancelled=cancelled), purpose, origin)
 

@@ -9,7 +9,7 @@ from .ui_kit import Badge, Card, hint
 
 
 class DestinationDialog(QDialog):
-    """``choice`` is ``local``, ``import``, ``open`` or empty; ``imported`` maps base name to its schemas."""
+    """``choice`` is ``local``, ``import``, ``open`` or empty; ``imported`` has the names already in PostgreSQL."""
 
     def __init__(self, names, imported, profile_title, parent=None):
         super().__init__(parent)
@@ -30,17 +30,17 @@ class DestinationDialog(QDialog):
 
         existing = [name for name in names if name in imported]
         everything = len(existing) == len(names)
-        card = Card("PostgreSQL com PostGIS", "Duas versões de cada base: a original, protegida contra mudanças, e a dev, "
-                    "para editar no QGIS ou pedir alterações à IA. Mapa por temas e análises funcionam nas duas.")
+        card = Card("PostgreSQL com PostGIS", "O mais rápido para mapas e consultas em bases grandes. Permite à IA cruzar todos os anos e "
+                    "distribuidoras e desenhar a rede inteira. A base fica protegida contra mudanças.")
         if existing:
             card.add_header_widget(Badge("Já importada" if everything else f"{len(existing)} já importada(s)", "success"))
         row = QHBoxLayout()
         if everything:
             row.addWidget(self._button("Abrir no PostgreSQL", "open", primary=True))
-            row.addWidget(self._button("Atualizar a original", "import"))
+            row.addWidget(self._button("Importar de novo", "import"))
             row.addStretch(1)
             card.add(row)
-            card.add(hint("Atualizar importa de novo a original a partir do arquivo baixado e mantém a dev como está."))
+            card.add(hint("Importar de novo substitui a base do banco pelo arquivo baixado."))
         else:
             row.addWidget(self._button("Importar para o PostgreSQL", "import", primary=True))
             row.addStretch(1)

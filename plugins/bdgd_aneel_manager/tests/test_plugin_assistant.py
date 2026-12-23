@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from qgis.core import QgsProject
+from qgis.core import QgsProject, QgsVectorLayer
 from qgis.PyQt.QtCore import QObject, QSettings, Qt, pyqtSignal
 from qgis.PyQt.QtTest import QTest
 from qgis.PyQt.QtWidgets import QFileDialog, QLabel, QMessageBox, QToolButton
@@ -39,8 +39,10 @@ class PluginCase(QgisCase):
         self.database = database.start()
         self.addCleanup(database.stop)
         self.interface = Interface()
+        self.addCleanup(self.interface.close)
         self.interface.window.show()
         self.plugin = BdgdAneelPlugin(self.interface)
+        self.plugin.plain_panel = True  # The page has its own tests, in test_web_panel.
 
     def official_list(self, *publications):
         service = FakeService([{'results': list(publications), 'nextStart': -1}])
@@ -171,7 +173,7 @@ class DestinationTests(PluginCase):
         self.assertEqual((self.window.use_button.isVisible(), self.window.sync_button.isVisible()), (True, False))
         self.database.assert_not_called()  # Not installed: nothing is downloaded before it is needed.
 
-    def test_import_installs_the_database_first_and_ends_with_both_versions_for_the_ai(self):
+    def test_import_installs_the_database_first_and_ends_with_the_base_for_the_ai(self):
         threads = []
 
         class Import(QObject):
@@ -201,14 +203,14 @@ class DestinationTests(PluginCase):
             self.window._start_import()
             self.assertEqual([name for name, _ in threads[0].bases], ['TESTE_RJ_2024'])
             with patch.object(self.window.postgres_browser, 'select_connection'):
-                threads[0].succeeded.emit([{'original': 'teste_rj_2024', 'dev': 'teste_rj_2024_dev', 'kept_dev': False}])
+                threads[0].succeeded.emit([{'schema': 'teste_rj_2024', 'tables': 1, 'rows': 3}])
             threads[0].finished.emit()
         browser = self.window.postgres_browser
         browser.connection_combo.addItem('BDGD automático')
-        browser.catalog_loaded(catalog_entries([(schema, 'ctmt', 3, '', 'objectid', True) for schema in ('teste_rj_2024', 'teste_rj_2024_dev')], []), '')
+        browser.catalog_loaded(catalog_entries([('teste_rj_2024', 'ctmt', 3, '', 'objectid', True)], []), '')
         self.assertEqual(offered, ['BDGD automático'])
-        self.assertEqual(browser.selected_scope()['schemas'], ['teste_rj_2024'])  # Analyses use one version per year.
-        self.assertEqual((self.window.base_sources.currentIndex(), browser.dev_button.text()), (1, 'Refazer dev a partir da original…'))
+        self.assertEqual(browser.selected_scope()['schemas'], ['teste_rj_2024'])
+        self.assertEqual((self.window.base_sources.currentIndex(), browser.imported_bases()), (1, {'TESTE_RJ_2024': 'teste_rj_2024'}))
         self.assertIn('no PostgreSQL', self.window.base_table.item(0, 1).text())
 
     def test_database_is_moved_from_the_storage_options(self):
@@ -240,13 +242,62 @@ class DestinationTests(PluginCase):
             thread.finished.emit()
         self.assertEqual((self.window.status.text(), self.window.move_thread, self.window.use_button.isEnabled()), ('Sem espaço.', None, True))
 
-    def test_dev_is_only_rebuilt_after_confirmation(self):
-        with patch.object(self.window, '_request_import') as requested, \
-                patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.No):
-            self.window._dev_requested('TESTE_RJ_2024', True)
-            requested.assert_not_called()
-            self.window._dev_requested('TESTE_RJ_2024', False)
-            requested.assert_called_once()
+    def test_window_opens_before_reading_the_disk_or_loading_the_charts(self):
+        self.assertIsNone(self.window._results_panel)
+        table = self.window.base_table
+        self.wait(lambda: 'iB' in table.item(0, 3).text())  # The size arrives by itself.
+        self.wait(lambda: self.window.estimate_population.text() not in ('Calculando…', '—'))
+        slow, read = threading.Event(), []
+
+        def measure():
+            slow.wait(5)
+            read.append(threading.current_thread() is threading.main_thread())
+            return 1024
+
+        self.window._measure('size', 'x', measure)
+        self.window._measure('size', 'x', measure)  # Asked twice, read once.
+        slow.set()
+        self.wait(lambda: 'x' in self.window.local_size_cache)
+        self.assertEqual(read, [False])
+        self.window.stop_reading()
+        self.window._reader.join(5)
+        self.assertFalse(self.window._reader.is_alive())
+
+    def test_copies_of_version_022_are_deleted_only_after_confirmation(self):
+        started = []
+
+        class Copies(QObject):
+            progress, succeeded = pyqtSignal(str, int), pyqtSignal(object)
+            failed, finished = pyqtSignal(str), pyqtSignal()
+
+            def __init__(self, information):
+                super().__init__()
+                started.append(self)
+
+            def start(self):
+                self.progress.emit('Apagando', 40)
+
+        browser = self.window.postgres_browser
+        self.assertFalse(browser.copies_card.isVisibleTo(browser))
+        browser.show_copies([('teste_rj_2024_dev', 30 * 1024**3)])
+        self.assertTrue(browser.copies_card.isVisibleTo(browser))
+        self.assertIn('ocupam 30 GiB', browser.copies_status.text())
+        layer = QgsVectorLayer('Point?crs=EPSG:4674', 'Da cópia', 'memory')
+        layer.setCustomProperty('bdgd/schema', 'teste_rj_2024_dev')
+        QgsProject.instance().addMapLayer(layer)
+        self.addCleanup(QgsProject.instance().clear)
+        connection = patch.object(plugin_module.QgsProviderRegistry.instance().providerMetadata('postgres').__class__, 'findConnection',
+                                  lambda *_: SimpleNamespace(uri=lambda: "dbname='x'"))
+        with patch.object(plugin_module, 'CopiesThread', Copies), connection, patch.object(browser, 'select_connection'):
+            for answer in (QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes):
+                with patch.object(QMessageBox, 'question', return_value=answer) as asked:
+                    browser.copies_button.click()
+                self.assertIn('As bases originais não são tocadas', asked.call_args[0][2])
+            self.assertEqual((len(started), self.window.pause_sync_button.text()), (1, 'Cancelar limpeza'))
+            started[0].succeeded.emit({'schemas': ['teste_rj_2024_dev'], 'bytes': 30 * 1024**3, 'remaining': 0})
+            started[0].finished.emit()
+        self.assertEqual((QgsProject.instance().mapLayers(), self.window.import_thread), ({}, None))
+        self.assertIn('30.0 GiB liberados', self.window.status.text())
 
 
 class WholeJourneyTests(PluginCase):

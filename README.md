@@ -8,14 +8,14 @@ interessados.
 
 ## Instalação no QGIS
 
-1. Baixe [bdgd_aneel_manager_0.22.0.zip](bdgd_aneel_manager_0.22.0.zip).
+1. Baixe [bdgd_aneel_manager_0.23.0.zip](bdgd_aneel_manager_0.23.0.zip).
 2. No QGIS, abra **Complementos → Gerenciar e Instalar Complementos →
    Instalar a partir de ZIP** e selecione o arquivo baixado.
 3. Ative **Explorador BDGD** e abra o plugin pelo botão na barra de ferramentas
    ou pelo menu **Banco de dados → BDGD ANEEL**.
 4. Para perguntar às bases com IA, use o botão **Assistente BDGD**, ao lado.
 
-**Versão atual:** 0.22.0, experimental, validada com **QGIS 4.4.0**. As telas
+**Versão atual:** 0.23.0, experimental, validada com **QGIS 4.4.0**. As telas
 também foram testadas com Qt 5.15, usado pelo QGIS 3, mas a última validação
 completa no QGIS 3 é a da versão 0.21.0 (QGIS 3.44.6). Os metadados declaram
 QGIS 3.28 a 4.99. O plugin usa NumPy, GDAL e Matplotlib do Python do QGIS.
@@ -29,7 +29,7 @@ O QGIS continua disponível durante a preparação.
 O assistente é um painel de conversa dentro do QGIS. Ele responde em português
 **exclusivamente sobre as BDGDs que você tem** e mostra, em cada resposta, a
 base e as tabelas usadas, o SQL e os dados calculados. Também desenha gráficos
-e leva resultados ao mapa.
+e monta mapas explicados no QGIS.
 
 1. Abra **Assistente BDGD**, vá ao catálogo da ANEEL e baixe a distribuidora e
    o ano.
@@ -50,6 +50,38 @@ e leva resultados ao mapa.
 A Anthropic não permite que complementos usem o login do plano Claude. Quem
 assina o Claude pode usá-lo pela conexão MCP, abaixo.
 
+### Mapas feitos pela conversa
+
+Peça, por exemplo: *Quero ver a rede elétrica de Goiás de forma didática, com
+geração, subestações e grandes consumidores.* O assistente monta o mapa por
+partes e você pede ajustes na mesma conversa:
+
+- **Camadas** de uma consulta, de uma tabela inteira ou de elementos localizados
+  pelo código. Redes com milhões de trechos são resumidas no banco antes de ir
+  ao mapa.
+- **Aparência** por categorias, faixas de valor, regras, tamanho proporcional,
+  mapa de calor ou agrupamento, com ícones do setor elétrico, rótulos e fundo.
+- **Explicação na tela:** título, legenda, fonte e um roteiro em cenas, que você
+  percorre com as setas do cartão.
+- **Arquivo:** PDF ou imagem, com uma página por cena. O layout também fica no
+  projeto do QGIS, para você continuar editando.
+
+As camadas são arquivos GeoPackage guardados em `_mapas`, na pasta das bases. A IA
+só remove camadas que ela criou. Se você pedir, também muda a aparência das que já
+estavam no projeto e guarda o estilo anterior.
+
+O fundo claro padrão é o da Esri, sem cadastro. O CARTO passou a exigir uma
+chave, gratuita para uso não comercial; se você tiver uma, informe-a em
+**Conectar IA → Mapa base**. Se o serviço não responder, o mapa sai sem fundo e a
+IA avisa.
+
+### Nível de esforço
+
+Em **Esforço**, ao lado do campo de pergunta, você escolhe quanto o modelo pensa
+antes de responder. Mais esforço ajuda em mapas e análises complexos, mas demora
+e gasta mais. A troca vale já para a próxima etapa, mesmo no meio de uma resposta.
+A mesma opção está em **Conectar IA**. Só aparecem os níveis que o modelo aceita.
+
 ### Usar no Claude, no Codex e em outros programas (MCP)
 
 O plugin tem um servidor [MCP](https://modelcontextprotocol.io) próprio. No menu
@@ -63,13 +95,13 @@ camadas de mapa do chat, sem acesso a outros arquivos.
 
 - **Consultas só leem.** Cada consulta é conferida antes de executar e roda em uma
   conexão que não permite alterar as bases nem ler outros arquivos ou tabelas.
-- **Alterações só na dev, com sua aprovação.** A IA do chat ou do MCP pode propor
-  mudanças na versão dev. O QGIS mostra o comando e as linhas atingidas, e nada
-  é gravado sem o seu OK. O comando roda com um usuário do banco que não alcança
-  a original. As mudanças ficam registradas em `bdgd_admin.dev_log`.
+- **A IA não altera dados.** Cada base importada é uma cópia única, protegida no
+  próprio banco contra mudanças.
 - **O que sai do computador.** Sua pergunta, a descrição das tabelas consultadas,
   com exemplos de valores, e até 100 linhas de cada resultado vão para a IA
-  escolhida. A base não é enviada. Com um modelo local, nada sai.
+  escolhida. Ao montar um mapa, vai também uma imagem da área do mapa, com o que
+  estiver visível nela, para a IA conferir o resultado. A base não é enviada. Com
+  um modelo local, nada sai.
 - **O que fica no computador.** Conversas e credenciais ficam na sua conta (no
   Windows, em `%LOCALAPPDATA%/ExploradorBDGD`, com as credenciais cifradas pelo
   sistema) e nunca vão para os projetos do QGIS. As camadas criadas no mapa
@@ -92,6 +124,7 @@ camadas de mapa do chat, sem acesso a outros arquivos.
 - Consulta e carregamento de camadas das bases já importadas no PostgreSQL.
 - Lista oficial das publicações da ANEEL e download das geodatabases.
 - Assistente que responde perguntas sobre as bases com a IA que você já usa.
+- Mapas montados pela conversa, com legenda, roteiro em cenas e PDF.
 - Servidor MCP para consultar as bases a partir de outros programas de IA.
 - Análises descritivas de consumo, amostragem configurável, indicadores,
   gráficos, filtros e exportação de resultados com metadados de execução.
@@ -102,14 +135,16 @@ O plugin prepara a infraestrutura do banco; **uma instalação nova começa
 sem bases importadas**. O usuário escolhe as distribuidoras e os anos que
 pretende estudar. Depois de cada download, o plugin pergunta como usar a base:
 
-- **PostgreSQL com PostGIS:** cria duas versões. A **original**
-  (`chesp_2025`) é protegida contra mudanças no próprio banco. A **dev**
-  (`chesp_2025_dev`) é uma cópia completa para editar no QGIS, testar e pedir
-  alterações à IA. Mapa por temas e análises funcionam nas duas. Importar de
-  novo atualiza a original e mantém a dev; **Refazer dev** descarta as mudanças.
+- **PostgreSQL com PostGIS:** copia a base para o banco (`chesp_2025`), protegida
+  contra mudanças. Mapas por tema, análises e perguntas à IA usam essa cópia.
+  Importar de novo a atualiza.
 - **Local:** abre a geodatabase baixada, somente leitura, sem usar o banco.
 
-As duas versões ocupam cerca de três vezes o tamanho da geodatabase. Para usar
+A versão 0.22.0 criava também uma cópia `_dev` de cada base. Ela não é mais usada:
+**Apagar cópias dev**, em **Meu PostgreSQL**, mostra quanto ocupam e libera o
+espaço depois da sua confirmação.
+
+Para importar, tenha livre no disco o dobro do tamanho da geodatabase mais 2 GiB. Para usar
 outro disco, abra **Opções avançadas de armazenamento** no catálogo: a **Pasta
 das bases** vale para os downloads, e **Mover para outra unidade** leva o banco
 inteiro. O banco é copiado, conferido arquivo por arquivo e ligado no novo
@@ -124,7 +159,7 @@ download da interface. Quem preferir pode informar, nas opções avançadas, um
 catálogo CSV próprio com os campos `id`, `type`, `title`, `tags` e `modified`.
 
 Na origem PostgreSQL, as bases disponíveis são reconhecidas por schemas
-no padrão `distribuidora_AAAA`, com `_dev` para a versão editável. Selecione a distribuidora, os anos e as
+no padrão `distribuidora_AAAA`. Selecione a distribuidora, os anos e as
 camadas para adicioná-las ao mapa ou definir uma análise. Bases já presentes
 na instalação portátil administrada pelo projeto podem ser reutilizadas.
 
@@ -145,7 +180,7 @@ Para executar os testes, utilize o Python distribuído com seu QGIS:
 & '<OSGeo4W>/bin/python-qgis.bat' scripts/test_plugin.py
 ```
 
-A versão 0.22.0 passou por **197 testes automatizados** no QGIS 4.4.0. O que
+A versão 0.23.0 passou por **242 testes automatizados** no QGIS 4.4.0. O que
 foi e o que não foi verificado está em
 [VALIDATION.md](plugins/bdgd_aneel_manager/VALIDATION.md). O teste de
 integração do banco usa os ZIPs oficiais em `logs/bootstrap_downloads/`; essas

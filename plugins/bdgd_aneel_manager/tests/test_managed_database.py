@@ -143,7 +143,8 @@ class ManagedDatabaseTests(unittest.TestCase):
         self.assertTrue(moved.is_relative_to(other) and (moved / 'pg_notify').is_dir())
         self.assertEqual((moved / 'base/1/100').read_text(), (data / 'base/1/100').read_text())
         self.assertFalse((moved / 'postmaster.pid').exists())
-        self.assertEqual(ManagedDatabase(self.root).location(), {'data': str(moved), 'previous': str(data), 'legacy': False})
+        place = ManagedDatabase(self.root).location()
+        self.assertEqual((place['data'], place['previous'], place['legacy'], place['host']), (str(moved), str(data), False, '127.0.0.1'))
         self.assertTrue((data / 'PG_VERSION').exists())  # Deleted only when the user asks.
         shutil.rmtree(moved)  # The drive is unplugged: never create an empty database in its place.
         again = ManagedDatabase(self.root)

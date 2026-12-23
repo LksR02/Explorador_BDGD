@@ -6,12 +6,14 @@ including models that run on their own computer (Ollama, LM Studio).
 from __future__ import annotations
 
 from ..http_client import classify
-from .base import ModelInfo, Provider, ToolCall, Turn, interrupted, load_event
+from .base import ModelInfo, Provider, ToolCall, Turn, data_uri, interrupted, load_event
 
 
 class ChatCompletionsProvider(Provider):
-    def __init__(self, base_url, api_key='', http=None, model_filter=None, extra_headers=None, listing=None):
+    def __init__(self, base_url, api_key='', http=None, model_filter=None, extra_headers=None, listing=None, traits=None, nested=False):
+        """``traits(item)`` reads what the service says about a model; ``nested`` sends the effort inside ``reasoning``."""
         super().__init__(http)
+        self._read_traits, self._nested = traits or (lambda item: {}), nested
         self._base, self._key = base_url.rstrip('/'), api_key
         self._filter, self._extra, self._listing = model_filter or (lambda item: True), extra_headers or {}, listing
 
@@ -27,7 +29,7 @@ class ChatCompletionsProvider(Provider):
         for item in answer.get('data') or []:
             if item.get('id') and self._filter(item):
                 identifier = item['id'].removeprefix('models/')
-                models.append(ModelInfo(identifier, item.get('name') or item.get('display_name') or identifier))
+                models.append(ModelInfo(identifier, item.get('name') or item.get('display_name') or identifier, self._read_traits(item)))
         return models
 
     def start(self, instructions, tools, transcript=()):
@@ -42,12 +44,23 @@ class ChatCompletionsProvider(Provider):
 
     def add_results(self, results):
         self.messages += [{'role': 'tool', 'tool_call_id': call.id, 'content': ('Erro: ' if error else '') + text}
-                          for call, text, error in results]
+                          for call, text, error, _image in results]
+        images = [image for *_, image in results if image]
+        if images and self.vision:  # In this format a tool answers with text only: the picture follows as a message.
+            self.messages.append({'role': 'user', 'content': [
+                {'type': 'text', 'text': '[Imagem do mapa devolvida por ver_mapa.]'},
+                *({'type': 'image_url', 'image_url': {'url': data_uri(image)}} for image in images)]})
+
+    def forget_images(self):
+        if isinstance(self.messages[-1].get('content'), list):
+            self.messages.pop()
 
     def run(self, model, on_text, cancellation):
         body = {'model': model, 'messages': self.messages, 'stream': True, 'stream_options': {'include_usage': True},
                 'tools': [{'type': 'function', 'function': {'name': tool.name, 'description': tool.description,
                                                             'parameters': tool.schema}} for tool in self.tools]}
+        if self.effort:
+            body.update({'reasoning': {'effort': self.effort}} if self._nested else {'reasoning_effort': self.effort})
         text, calls, reasoning, reason, usage, served = [], {}, [], None, {}, model
         for _event, data in self.http.stream(f'{self._base}/chat/completions', self._headers(), body, cancellation):
             if data.strip() == '[DONE]':

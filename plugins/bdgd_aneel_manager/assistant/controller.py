@@ -5,6 +5,7 @@ base, asking an AI, signing in) runs in a :class:`Task` thread.
 """
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from .agent import Conversation
 from .all_bases import AllBases
 from .history import History
 from .http_client import ApiError, Cancellation, HttpClient
+from .ibge import load_activities
 from .local_base import BaseError, Cancelled, LocalEngine, QueryFailed, discover_bases
 from .map_layers import InterfaceCalls, MapServices
 from .mcp_server import DEFAULT_PORT, McpServer
@@ -97,11 +99,12 @@ class AssistantController(QObject):
         self.http = HttpClient(qgis_proxy())
         self.workspace = Workspace()
         self.calls = InterfaceCalls(self)
-        self.map = MapServices(iface, self.calls)
-        self.toolbox = Toolbox(self.workspace, self.map)
+        self.map = MapServices(iface, self.calls, self.database_uri, self, lambda: self.carto_key)
+        self.toolbox = Toolbox(self.workspace, self.map, lambda: self._storage)
         self.server = McpServer(self.toolbox, version, self.folder, self.store, self._external)
         self.tasks, self._provider, self._provider_key = set(), None, None
         self.preparation, self.pending, self.database_problem = None, [], ''
+        self._storage, self._effort = self.storage, self._saved_effort()  # Plain values: worker threads read them.
         self.new_conversation()
         QCoreApplication.instance().aboutToQuit.connect(self.shutdown)
 
@@ -111,6 +114,14 @@ class AssistantController(QObject):
 
     def set_value(self, name, value):
         self.settings.setValue(SETTINGS + name, value)
+
+    @property
+    def carto_key(self):
+        """Key the user asked CARTO for; without it another light base map is used."""
+        return (self.store.get('carto') or {}).get('key', '')
+
+    def set_carto_key(self, key):
+        self.store.set('carto', {'key': key}) if key else self.store.delete('carto')
 
     @property
     def storage(self):
@@ -142,6 +153,7 @@ class AssistantController(QObject):
         for task in list(self.tasks):
             task.wait(8000)
         self.server.stop()
+        self.map.close()
         self.workspace.close()
 
     # ---------------------------------------------------------------- bases
@@ -154,7 +166,8 @@ class AssistantController(QObject):
             return {}  # Codes remain usable without the names.
 
     def refresh_bases(self, connection=None):
-        """Offer everything there is: schemas of PostgreSQL, original and dev, and downloaded files."""
+        """Offer everything there is: schemas of PostgreSQL and downloaded files."""
+        self._storage = self.storage
         if connection and connection != self.connection:
             self.set_value('conexao', connection)
         if self.preparation is not None:
@@ -163,15 +176,16 @@ class AssistantController(QObject):
 
         def work(task):
             names, imported, self.database_problem = self._municipalities(), None, ''
+            activities = load_activities(Path(storage) / '_cache' / 'cnae_ibge.json')
             if open_database is not None:
                 try:
-                    imported = PostgresEngine.of_database(open_database(task), names)
+                    imported = PostgresEngine.of_database(open_database(task), names, activities)
                 except BaseError as error:  # The downloaded files remain available.
                     self.database_problem = str(error)
                     log(f'Assistente BDGD: {error}', Qgis.MessageLevel.Warning)
             schemas = imported.bases if imported else {}
             files = [base for base in discover_bases(storage) if base.schema not in schemas]
-            local = LocalEngine(files, names, self.preparing.emit) if files else None
+            local = LocalEngine(files, names, self.preparing.emit, activities) if files else None
             if not imported and not local:
                 return None
             everything = AllBases(imported, local)
@@ -256,9 +270,22 @@ class AssistantController(QObject):
             return None  # Removed from QGIS.
         return lambda _task: information
 
+    def database_uri(self):
+        """Address for map layers: as saved in QGIS, so that no password is written to a project."""
+        try:
+            return QgsProviderRegistry.instance().providerMetadata('postgres').findConnection(self.connection).uri()
+        except Exception:
+            state = ManagedDatabase().location()
+            if self.connection != CONNECTION_NAME or not state:
+                raise BaseError('A conexão do PostgreSQL não está mais salva no QGIS.') from None
+            uri = QgsDataSourceUri()
+            uri.setConnection(state['host'], str(state['port']), state['database'], state['username'], '')
+            return uri.uri(False)
+
     def resume(self):
         """Open every base, and the access for other AI programs if the user left it on."""
         self.refresh_bases()
+        self._complete_model()
         if self.mcp_enabled:
             try:
                 self.set_mcp(True)
@@ -279,12 +306,57 @@ class AssistantController(QObject):
     def model_label(self):
         return self.value(f'modelo_nome/{self.provider_key}') or self.model
 
-    def use_model(self, key, model):
-        """Choose the AI service and model for the next questions."""
+    @property
+    def traits(self):
+        """What is known about the model in use: accepted effort levels, its default and whether it sees images."""
+        try:
+            return json.loads(self.value(f'modelo_dados/{self.provider_key}') or '{}') if self.provider_key else {}
+        except ValueError:
+            return {}
+
+    def use_model(self, key, model, effort=None):
+        """Choose the AI service and model, and optionally the effort, for the next questions."""
         self.set_value('ia', key)
         self.set_value(f'modelo/{key}', model.id)
         self.set_value(f'modelo_nome/{key}', model.label)
-        self._provider = None
+        self.set_value(f'modelo_dados/{key}', json.dumps({name: model.traits[name] for name in ('efforts', 'effort', 'vision') if name in model.traits}))
+        if effort is not None:
+            self.set_value(f'esforco/{key}', effort)
+        self._provider, self._effort = None, self._saved_effort()
+        self.changed.emit()
+
+    def _complete_model(self):
+        """A model chosen in an earlier version has no levels saved: ask the service once."""
+        key, model = self.provider_key, self.model
+        if not (key and model) or self.traits:
+            return
+
+        def loaded(models):
+            found = next((item for item in models if item.id == model), None)
+            if found is not None and found.traits and (key, model) == (self.provider_key, self.model):
+                self.use_model(key, found)
+
+        self.list_models(key, loaded, lambda _error: None)
+
+    # Reasoning effort -------------------------------------------------------
+    @property
+    def efforts(self):
+        """Levels the model in use accepts; empty when it has no such control."""
+        return self.traits.get('efforts', [])
+
+    def _saved_effort(self):
+        chosen = self.value(f'esforco/{self.provider_key}') if self.provider_key else ''
+        return chosen if chosen in self.efforts else ''
+
+    @property
+    def effort(self):
+        """Level chosen by the user; empty to follow the model's own default."""
+        return self._effort
+
+    def set_effort(self, level):
+        """Takes effect on the next step, even of an answer in progress."""
+        self.set_value(f'esforco/{self.provider_key}', level)
+        self._effort = self._saved_effort()
         self.changed.emit()
 
     def provider(self):
@@ -348,11 +420,12 @@ class AssistantController(QObject):
 
     def ask(self, question, mode, reported, succeeded, failed):
         conversation, provider, model, identifier = self.conversation, self.provider(), self.model, self.identifier
+        provider.vision = bool(self.traits.get('vision'))
         bases = [base.name for base in self.workspace.engine.bases.values()] if self.workspace.engine else []
 
         def work(task):
             conversation.use(provider)
-            exchange = conversation.ask(question, model, mode, task.reported.emit, task.cancellation)
+            exchange = conversation.ask(question, model, mode, task.reported.emit, task.cancellation, lambda: self._effort)
             try:
                 self.history.save(identifier, conversation.exchanges, bases)
             except OSError:

@@ -12,15 +12,16 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from bdgd_aneel_manager.assistant import http_client, sign_in
-from bdgd_aneel_manager.assistant.agent import Conversation
+from bdgd_aneel_manager.assistant.agent import MAX_STEPS, Conversation
 from bdgd_aneel_manager.assistant.http_client import ApiError, Cancellation, HttpClient
 from bdgd_aneel_manager.assistant.local_base import LocalEngine, discover_bases
 from bdgd_aneel_manager.assistant.providers.anthropic import AnthropicProvider
-from bdgd_aneel_manager.assistant.providers.catalog import PROVIDERS, connected, create
+from bdgd_aneel_manager.assistant.providers.catalog import PROVIDERS, _gemini_traits, _openrouter_traits, connected, create
 from bdgd_aneel_manager.assistant.providers.chat_completions import ChatCompletionsProvider
 from bdgd_aneel_manager.assistant.providers.openai_responses import OpenAIProvider
 from bdgd_aneel_manager.assistant.secret_store import SecretStore
-from bdgd_aneel_manager.assistant.tools import Toolbox
+from bdgd_aneel_manager.assistant.tool_definitions import DEFINITIONS
+from bdgd_aneel_manager.assistant.tools import Outcome, Toolbox
 from bdgd_aneel_manager.assistant.workspace import Workspace
 from bdgd_aneel_manager.tests.bdgd_fixture import prepared_storage
 from bdgd_aneel_manager.tests.fake_ai import (
@@ -46,10 +47,10 @@ class ServiceCase(unittest.TestCase):
         self.addCleanup(service.close)
         return service
 
-    def ask(self, provider, question='Quantas unidades existem?', cancellation=None, mode='direta'):
+    def ask(self, provider, question='Quantas unidades existem?', cancellation=None, mode='direta', effort=lambda: None):
         self.conversation.use(provider)
         return self.conversation.ask(question, 'claude-opus-5-6', mode, lambda kind, value: self.events.append((kind, value)),
-                                     cancellation or Cancellation())
+                                     cancellation or Cancellation(), effort)
 
     def streamed(self):
         return ''.join(value for kind, value in self.events if kind == 'text')
@@ -147,7 +148,7 @@ class OtherServicesTests(ServiceCase):
         self.assertEqual(self.ask(provider).answer, '240 unidades.')
         first, second = (item['body'] for item in service.requests)
         self.assertEqual((first['store'], first['stream'], first['tools'][0]['type'], len(first['tools'][0]['tools'])),
-                         (False, True, 'namespace', 7))
+                         (False, True, 'namespace', len(DEFINITIONS)))
         self.assertFalse({'temperature', 'max_output_tokens', 'metadata', 'previous_response_id', 'user'} & set(first))
         self.assertEqual([item.get('type', item.get('role')) for item in second['input']],
                          ['user', 'reasoning', 'function_call', 'function_call_output'])
@@ -191,11 +192,11 @@ class OtherServicesTests(ServiceCase):
         self.assertIn('bases disponíveis', history[2]['content'])
 
     def test_endless_tool_use_is_bounded(self):
-        script = [chat_answer(tools=[(f'c{i}', 'listar_bases', {})]) for i in range(20)]
+        script = [chat_answer(tools=[(f'c{i}', 'listar_bases', {})]) for i in range(MAX_STEPS + 1)]
         service = self.service(*script)
         with self.assertRaisesRegex(ApiError, 'etapas demais'):
             self.ask(ChatCompletionsProvider(service.url))
-        self.assertEqual(len(service.requests), 16)
+        self.assertEqual(len(service.requests), MAX_STEPS)
         self.assertIn('Limite de etapas', service.requests[-1]['body']['messages'][-1]['content'])
 
     def test_catalogue_lists_only_usable_models(self):
@@ -205,6 +206,99 @@ class OtherServicesTests(ServiceCase):
         provider = OpenAIProvider(lambda: 'k', base_url=service.url)
         self.assertEqual([model.id for model in provider.models()], ['gpt-9', 'gpt-8'])
         self.assertEqual([model.label for model in provider.models()], ['A'])
+
+
+class EffortTests(ServiceCase):
+    """The level reaches each service in its own words and may change in the middle of an answer."""
+
+    def bodies(self, provider, service, *levels):
+        chosen = iter(levels)
+        self.ask(provider, effort=lambda: next(chosen))
+        return [item['body'] for item in service.requests if item['method'] == 'POST']
+
+    def test_level_is_read_again_before_each_step(self):
+        service = self.service(CLAUDE_MODELS, claude_answer(tools=[('t1', 'consultar', COUNT)]), claude_answer('ok'))
+        bodies = self.bodies(AnthropicProvider('k', base_url=service.url), service, 'low', 'max')
+        self.assertEqual([(body['output_config'], body['max_tokens']) for body in bodies], [({'effort': 'low'}, 32000), ({'effort': 'max'}, 64000)])
+        service = self.service(CLAUDE_MODELS, claude_answer('ok'))
+        self.assertEqual(self.bodies(AnthropicProvider('k', base_url=service.url), service, None)[0]['output_config'], {'effort': 'medium'})
+
+    def test_each_service_has_its_own_field(self):
+        service = self.service(responses_answer('ok'), responses_answer('ok'))
+        provider = OpenAIProvider(lambda: 'k', base_url=service.url)
+        self.assertEqual(self.bodies(provider, service, 'xhigh')[0]['reasoning'], {'effort': 'xhigh'})
+        self.assertNotIn('reasoning', self.bodies(provider, service, None)[-1])  # The service's own default.
+        service = self.service(chat_answer('ok'))
+        self.assertEqual(self.bodies(ChatCompletionsProvider(service.url), service, 'high')[0]['reasoning_effort'], 'high')
+        service = self.service(chat_answer('ok'))
+        self.assertEqual(self.bodies(ChatCompletionsProvider(service.url, nested=True), service, 'high')[0]['reasoning'], {'effort': 'high'})
+
+    def test_model_without_the_level_still_answers(self):
+        refused = (400, {'error': {'message': "Unsupported value: 'reasoning.effort' does not support 'max'", 'code': 'unsupported_value'}})
+        service = self.service(refused, responses_answer('ok'), (400, {'error': {'message': 'other', 'code': 'x'}}))
+        provider = OpenAIProvider(lambda: 'k', base_url=service.url)
+        bodies = self.bodies(provider, service, 'max')
+        self.assertEqual(['reasoning' in body for body in bodies], [True, False])
+        with self.assertRaises(ApiError):  # Any other refusal is reported as it is.
+            self.ask(provider, effort=lambda: 'max')
+
+    def test_levels_come_from_what_each_service_publishes(self):
+        catalogue = {'models': [
+            {'slug': 'gpt-6.3-astra', 'visibility': 'list', 'default_reasoning_level': 'low', 'input_modalities': ['text', 'image'],
+             'supported_reasoning_levels': [{'effort': level} for level in ('low', 'medium', 'high', 'xhigh', 'max', 'ultra')]},
+            {'slug': 'texto', 'visibility': 'list', 'supported_reasoning_levels': [], 'input_modalities': ['text']}]}
+        service = self.service(catalogue, {'data': [{'id': 'gpt-6-luna'}, {'id': 'gpt-4o'}]}, CLAUDE_MODELS)
+        first, second = OpenAIProvider(lambda: 'k', base_url=service.url).models()
+        self.assertEqual(first.traits, {'efforts': ['low', 'medium', 'high', 'xhigh', 'max'], 'effort': 'medium', 'vision': True})
+        self.assertEqual(second.traits, {'vision': False})
+        self.assertEqual([bool(model.traits.get('efforts')) for model in OpenAIProvider(lambda: 'k', base_url=service.url).models()], [True, False])
+        opus, haiku = AnthropicProvider('k', base_url=service.url).models()
+        self.assertEqual((opus.traits['efforts'], opus.traits['effort'], opus.traits['vision']), (['low', 'medium', 'high', 'max'], 'medium', True))
+        self.assertNotIn('efforts', haiku.traits)
+        self.assertEqual(_openrouter_traits({'reasoning': {'supported_efforts': None, 'mandatory': True}})['efforts'][0], 'minimal')
+        self.assertEqual(_openrouter_traits({'reasoning': {'supported_efforts': ['high', 'low'], 'default_effort': 'high'},
+                                             'architecture': {'input_modalities': ['text', 'image']}}), {'efforts': ['low', 'high'], 'effort': 'high', 'vision': True})
+        self.assertEqual((_openrouter_traits({'id': 'x'}), _gemini_traits({'id': 'gemini-4-neon'})['efforts'][-1]), ({'vision': False}, 'xhigh'))
+
+
+class PictureTests(ServiceCase):
+    """What the map looks like goes back to models that can see, in the format of each service."""
+
+    def answers(self, provider, vision):
+        self.conversation.toolbox.call = lambda *_: Outcome('{"titulo":"Rede"}', image=(b'figura', 'image/jpeg'))
+        provider.vision = vision
+        self.ask(provider)
+
+    def test_picture_follows_the_text_of_the_tool(self):
+        uri, call = 'data:image/jpeg;base64,' + base64.b64encode(b'figura').decode(), ('c1', 'ver_mapa', {})
+        for vision in (True, False):
+            with self.subTest(vision=vision):
+                service = self.service(CLAUDE_MODELS, claude_answer(tools=[call]), claude_answer('ok'))
+                self.answers(AnthropicProvider('k', base_url=service.url), vision)
+                content = service.requests[-1]['body']['messages'][-1]['content'][0]['content']
+                self.assertEqual(content[1]['source'] if vision else content,
+                                 {'type': 'base64', 'media_type': 'image/jpeg', 'data': uri.split(',')[1]} if vision else '{"titulo":"Rede"}')
+                check_claude_history(service.requests)
+                service = self.service(responses_answer(tools=[call]), responses_answer('ok'))
+                self.answers(OpenAIProvider(lambda: 'k', base_url=service.url), vision)
+                output = service.requests[-1]['body']['input'][-1]['output']
+                self.assertEqual(output[1]['image_url'] if vision else output, uri if vision else '{"titulo":"Rede"}')
+                service = self.service(chat_answer(tools=[call]), chat_answer('ok'))
+                self.answers(ChatCompletionsProvider(service.url), vision)
+                last = service.requests[-1]['body']['messages'][-1]
+                self.assertEqual((last['role'], last['content'][1]['image_url']['url']) if vision else (last['role'], last['content']),
+                                 ('user', uri) if vision else ('tool', '{"titulo":"Rede"}'))
+
+
+    def test_service_without_pictures_still_answers(self):
+        refused, call = (400, {'error': {'message': 'This model does not support image input', 'code': 'x'}}), ('c1', 'ver_mapa', {})
+        for provider, answer in ((lambda url: AnthropicProvider('k', base_url=url), claude_answer), (lambda url: OpenAIProvider(lambda: 'k', base_url=url), responses_answer),
+                                 (ChatCompletionsProvider, chat_answer)):
+            with self.subTest(answer.__name__):
+                listing = [CLAUDE_MODELS] if answer is claude_answer else []
+                service = self.service(*listing, answer(tools=[call]), refused, answer('ok'))
+                self.answers(provider(service.url), True)
+                self.assertEqual([('image' in json.dumps(item['body']).replace('imagem', '')) for item in service.requests if item['method'] == 'POST'], [False, True, False])
 
 
 class NetworkTests(ServiceCase):

@@ -12,25 +12,17 @@ from qgis.PyQt.QtGui import (
     QTextFrameFormat, QTextLength, QTextTable,
 )
 from qgis.PyQt.QtWidgets import (
-    QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QPushButton,
+    QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
     QSizePolicy, QTableView, QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
 
 from ..theme import LINE, STATUS_COLORS
 from ..ui_kit import CollapsibleSection, item_alignment
 from .charts import render
-from .dictionary import table_summary
+from .panel_logic import EFFORTS, MODES, answer_text, count, describe_call, finished_step, seconds, sources_text
 from .style import DIALOG_STYLE
 
 PREVIEW_ROWS = 200
-
-
-def count(number, singular, plural):
-    return f'{display(number)} {singular if number == 1 else plural}'
-
-
-def seconds(value):
-    return 'menos de 0,1 s' if value < 0.1 else f'{display(round(value, 1), "").rstrip("0").rstrip(",")} s'
 
 
 def small(text='', wrap=True):
@@ -222,6 +214,36 @@ def result_table(data, limit=None):
     return table
 
 
+def show_table(parent, stored):
+    """The whole result in a window of its own."""
+    dialog = QDialog(parent)
+    dialog.setObjectName('BdgdAssistantDialog')
+    dialog.setStyleSheet(DIALOG_STYLE)
+    dialog.setWindowTitle(stored.purpose)
+    dialog.resize(900, 560)
+    QVBoxLayout(dialog).addWidget(result_table(stored.data))
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    dialog.show()
+
+
+def export_table(parent, stored):
+    path, _ = QFileDialog.getSaveFileName(parent, 'Exportar resultado', str(Path.home() / 'resultado_bdgd.csv'), 'CSV (*.csv)')
+    if path:
+        try:
+            write_csv(stored.data, path)
+        except OSError as error:
+            QMessageBox.warning(parent, 'Exportar resultado', f'Não foi possível salvar o arquivo: {error}')
+
+
+def save_chart(parent, chart):
+    path, _ = QFileDialog.getSaveFileName(parent, 'Salvar gráfico', str(Path.home() / 'grafico_bdgd.png'), 'PNG (*.png)')
+    if path:
+        try:
+            Path(path).write_bytes(render(chart, 920, 2.5))
+        except OSError as error:
+            QMessageBox.warning(parent, 'Salvar gráfico', f'Não foi possível salvar o arquivo: {error}')
+
+
 class ResultView(QWidget):
     """What one query calculated: rows, SQL and ways to take them away."""
 
@@ -251,30 +273,11 @@ class ResultView(QWidget):
         layout.addWidget(code)
         actions = QHBoxLayout()
         actions.setSpacing(2)
-        for text, callback in (('Copiar SQL', lambda: copy_text(data.sql)), ('Abrir tabela', self.enlarge),
-                               ('Exportar CSV', self.export)):
+        for text, callback in (('Copiar SQL', lambda: copy_text(data.sql)), ('Abrir tabela', lambda: show_table(self.window(), stored)),
+                               ('Exportar CSV', lambda: export_table(self.window(), stored))):
             actions.addWidget(link_button(text, callback))
         actions.addStretch(1)
         layout.addLayout(actions)
-
-    def enlarge(self):
-        dialog = QDialog(self.window())
-        dialog.setObjectName('BdgdAssistantDialog')
-        dialog.setStyleSheet(DIALOG_STYLE)
-        dialog.setWindowTitle(self.stored.purpose)
-        dialog.resize(900, 560)
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(result_table(self.stored.data))
-        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.show()
-
-    def export(self):
-        path, _ = QFileDialog.getSaveFileName(self, 'Exportar resultado', str(Path.home() / 'resultado_bdgd.csv'), 'CSV (*.csv)')
-        if path:
-            try:
-                write_csv(self.stored.data, path)
-            except OSError as error:
-                QMessageBox.warning(self, 'Exportar resultado', f'Não foi possível salvar o arquivo: {error}')
 
 
 class ChartView(QLabel):
@@ -330,19 +333,11 @@ class ChartView(QLabel):
         row = QHBoxLayout()
         row.addStretch(1)
         button = QPushButton('Salvar imagem…')
-        button.clicked.connect(lambda: self._save(dialog))
+        button.clicked.connect(lambda: save_chart(dialog, self.chart))
         row.addWidget(button)
         layout.addLayout(row)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.show()
-
-    def _save(self, parent):
-        path, _ = QFileDialog.getSaveFileName(parent, 'Salvar gráfico', str(Path.home() / 'grafico_bdgd.png'), 'PNG (*.png)')
-        if path:
-            try:
-                Path(path).write_bytes(render(self.chart, 920, 2.5))
-            except OSError as error:
-                QMessageBox.warning(parent, 'Salvar gráfico', f'Não foi possível salvar o arquivo: {error}')
 
 
 # -------------------------------------------------------------------- answers
@@ -428,23 +423,18 @@ class Answer(QFrame):
 
     def tool_finished(self, info):
         step, event = self._steps.get(info['id']), info['outcome'].event
-        kind = event.get('kind')
         if step is None:
             return
-        if kind == 'query':
-            stored = event['result']
-            step.set_state('done', f'{stored.purpose} · {seconds(stored.data.elapsed)}')
-        elif kind == 'declined':
-            step.set_state('error', f'{step.text_}: {event["message"]}')
-        elif kind == 'error' or info['outcome'].error:
-            step.set_state('error', f'{step.text_}: a IA vai corrigir o pedido')
+        state, text = finished_step(step.text_, info['outcome'])
+        step.set_state(state, text)
+        if state == 'error':
             step.setToolTip(event.get('message', ''))
-        else:
-            step.set_state('done', event.get('label'))
-        if kind == 'chart':
+        if event.get('kind') == 'chart':
             self.add_chart(event['chart'])
-        elif kind == 'map':
+        elif event.get('kind') == 'map' and event.get('created'):
             self.add_map(event)
+        elif event.get('kind') == 'file':
+            self.add_file(event['path'])
 
     # Final content ---------------------------------------------------------
     def add_chart(self, chart):
@@ -457,6 +447,12 @@ class Answer(QFrame):
         row.addWidget(small(text), 1)
         if event.get('layer_id'):
             row.addWidget(link_button('Ver no mapa', lambda: self.mapRequested.emit(event['layer_id'])))
+        self.body.addLayout(row)
+
+    def add_file(self, path):
+        row = QHBoxLayout()
+        row.addWidget(small(f'Mapa salvo: {Path(path).name}'), 1)
+        row.addWidget(link_button('Abrir', lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))))
         self.body.addLayout(row)
 
     def finish(self, exchange):
@@ -491,7 +487,7 @@ class Answer(QFrame):
             self.body.addWidget(section)
         row = QHBoxLayout()
         row.setSpacing(4)
-        label = small(sources_text(exchange.sources))
+        label = small(sources_text(exchange.sources) or 'Resposta sem consulta às bases.')
         if not exchange.sources:
             label.setStyleSheet(f'color:{STATUS_COLORS["warning"][0]};')
         row.addWidget(label, 1)
@@ -513,34 +509,6 @@ class Answer(QFrame):
         self.style().unpolish(self)
         self.style().polish(self)
         self.body.addWidget(Notice(title, message, actions, framed=False))
-
-
-def describe_call(name, arguments):
-    table = str(arguments.get('tabela', '')).split('.')[-1].upper().replace('_TAB', '')
-    readable = f'{table_summary(table)["nome"]} ({table})' if table else ''
-    return {
-        'listar_bases': 'Verificando as bases disponíveis', 'listar_tabelas': 'Conhecendo as tabelas da base',
-        'descrever_tabela': f'Conhecendo os campos de {readable}', 'consultar': str(arguments.get('objetivo') or 'Consultando os dados'),
-        'alterar_dev': f'Alterando a versão dev: {arguments.get("objetivo", "")}',
-        'criar_grafico': f'Desenhando o gráfico “{arguments.get("titulo", "")}”',
-        'mostrar_no_mapa': f'Levando ao mapa: {arguments.get("titulo", readable)}',
-    }.get(name, 'Trabalhando nos dados')
-
-
-def sources_text(sources):
-    if not sources:
-        return 'Resposta sem consulta às bases.'
-    groups = {}
-    for base, table in sources:
-        groups.setdefault(base, []).append(table)
-    return 'Fontes: ' + '; '.join(f'{base.replace("_", " ")} · {", ".join(tables)}'.rstrip(' ·') for base, tables in groups.items()) + ' (ANEEL)'
-
-
-def answer_text(exchange):
-    """Plain copy of an answer that keeps its provenance."""
-    parts = [exchange.answer, '', sources_text(exchange.sources)]
-    parts += [f'\n-- {stored.purpose}\n{stored.data.sql}' for stored in exchange.results]
-    return '\n'.join(parts)
 
 
 class Suggestion(QPushButton):
@@ -629,10 +597,11 @@ class QuestionEdit(QPlainTextEdit):
 
 
 class Composer(QFrame):
-    """Message box with the answer mode and the send/stop button."""
+    """Message box with the answer mode, the reasoning effort and the send/stop button."""
     asked = pyqtSignal(str)
     stopped = pyqtSignal()
     modeChanged = pyqtSignal(str)
+    effortChanged = pyqtSignal(str)
 
     def __init__(self, mode='direta', parent=None):
         super().__init__(parent)
@@ -650,8 +619,7 @@ class Composer(QFrame):
         row = QHBoxLayout()
         row.setSpacing(2)
         self.modes = QButtonGroup(self)
-        for key, text, tip in (('direta', 'Direta', 'Só a resposta, em poucas linhas'),
-                               ('detalhada', 'Detalhada', 'Resposta com o raciocínio, o recorte e as limitações')):
+        for key, text, tip in MODES:
             button = QPushButton(text)
             button.setObjectName('mode')
             button.setCheckable(True)
@@ -662,6 +630,14 @@ class Composer(QFrame):
             self.modes.addButton(button)
             button.setProperty('mode', key)
             row.addWidget(button)
+        self.effort = QToolButton()
+        self.effort.setObjectName('link')
+        self.effort.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.effort.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.effort.setToolTip('Quanto a IA pensa antes de responder. Vale já para a próxima etapa.')
+        self.effort.setMenu(QMenu(self.effort))
+        self.effort.hide()
+        row.addWidget(self.effort)
         row.addStretch(1)
         self.send = QPushButton('Enviar')
         self.send.setObjectName('primaryAction')
@@ -675,6 +651,19 @@ class Composer(QFrame):
     @property
     def mode(self):
         return self.modes.checkedButton().property('mode')
+
+    def show_efforts(self, levels, chosen, usual):
+        """Offer the levels the model accepts; hidden when it has no such control."""
+        menu = self.effort.menu()
+        menu.clear()
+        for level in levels:
+            name, tip = EFFORTS[level]
+            action = menu.addAction(f'{name}{" (padrão do modelo)" if level == usual else ""} · {tip}')
+            action.setCheckable(True)
+            action.setChecked(level == (chosen or usual))
+            action.triggered.connect(lambda _=False, value=level: self.effortChanged.emit(value))
+        self.effort.setText(f'Esforço: {EFFORTS[chosen or usual][0] if chosen or usual else "padrão"} ▾')
+        self.effort.setVisible(bool(levels))
 
     def _focus(self, focused):
         self.setProperty('focused', focused)

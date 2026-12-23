@@ -7,9 +7,11 @@ requests and requires tools to be grouped in a namespace.
 from __future__ import annotations
 
 from ..http_client import ApiError, classify
-from .base import ModelInfo, Provider, ToolCall, Turn, interrupted, load_event
+from .base import ModelInfo, Provider, ToolCall, Turn, data_uri, effort_traits, interrupted, load_event
 
 API = 'https://api.openai.com/v1'
+# Levels documented for the current families; the account catalogue, when it brings its own list, wins.
+USUAL_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 NAMESPACE = 'bdgd'
 
 
@@ -26,14 +28,22 @@ class OpenAIProvider(Provider):
     def models(self):
         answer = self.http.request('GET', f'{self._base}/models', self._headers())
         if 'models' in answer:  # Catalogue of the signed-in ChatGPT account, in its own order.
-            return [ModelInfo(item['slug'], item.get('display_name') or item['slug'])
+            return [ModelInfo(item['slug'], item.get('display_name') or item['slug'], self._traits(item))
                     for item in answer['models'] if item.get('visibility') == 'list']
         excluded = ('audio', 'realtime', 'image', 'transcribe', 'tts', 'search', 'embedding', 'instruct', 'moderation',
                     'codex', 'cyber')
         models = [item for item in answer.get('data', [])
                   if str(item.get('id', '')).startswith('gpt-') and not any(word in item['id'] for word in excluded)]
         models.sort(key=lambda item: item.get('created') or 0, reverse=True)
-        return [ModelInfo(item['id'], item['id']) for item in models]
+        return [ModelInfo(item['id'], item['id'], self._traits({'slug': item['id']})) for item in models]
+
+    @staticmethod
+    def _traits(item):
+        reasons = not item['slug'].startswith(('gpt-3', 'gpt-4')) and '-chat' not in item['slug']
+        levels = item.get('supported_reasoning_levels')
+        # Without an effort the API uses medium; the catalogue's own default belongs to another program.
+        traits = effort_traits(levels if levels is not None else USUAL_EFFORTS if reasons else (), 'medium')
+        return {**traits, 'vision': 'image' in item.get('input_modalities', ('text', 'image'))}
 
     def add_user(self, text):
         self.messages.append({'role': 'user', 'content': text})
@@ -43,7 +53,17 @@ class OpenAIProvider(Provider):
 
     def add_results(self, results):
         self.messages += [{'type': 'function_call_output', 'call_id': call.id,
-                           'output': ('Erro: ' if error else '') + text} for call, text, error in results]
+                           'output': self._output(('Erro: ' if error else '') + text, image)} for call, text, error, image in results]
+
+    def forget_images(self):
+        for item in self.messages:
+            if isinstance(item.get('output'), list):
+                item['output'] = item['output'][0]['text']
+
+    def _output(self, text, image):
+        if not image or not self.vision:
+            return text
+        return [{'type': 'input_text', 'text': text}, {'type': 'input_image', 'image_url': data_uri(image), 'detail': 'high'}]
 
     def run(self, model, on_text, cancellation):
         functions = [{'type': 'function', 'name': tool.name, 'description': tool.description,
@@ -53,6 +73,8 @@ class OpenAIProvider(Provider):
                           'description': 'Consulta às bases BDGD ativas no QGIS.'}]
         body = {'model': model, 'instructions': self.instructions, 'input': self.messages, 'store': False, 'stream': True,
                 'tools': functions}
+        if self.effort:
+            body['reasoning'] = {'effort': self.effort}
         items, final = {}, None
         for _event, data in self.http.stream(f'{self._base}/responses', self._headers(), body, cancellation):
             event = load_event(data)
