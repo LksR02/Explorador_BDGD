@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src file:; style-src file: 'unsafe-inline'; img-src data:">
+<title>Assistente BDGD</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <button id="bases" class="pill" type="button"></button>
+  <button id="ia" class="pill" type="button"></button>
+  <span class="space"></span>
+  <button id="nova" class="icon" type="button" title="Nova conversa" aria-label="Nova conversa"></button>
+  <button id="historico" class="icon" type="button" title="Conversas anteriores" aria-label="Conversas anteriores"></button>
+  <button id="menu" class="icon" type="button" title="Mais opções" aria-label="Mais opções"></button>
+</header>
+<main id="conversa" tabindex="-1" aria-live="off"></main>
+<button id="fim" type="button" title="Ir para o fim" aria-label="Ir para o fim" hidden></button>
+<footer>
+  <div id="preparo" hidden><span></span><progress max="100"></progress><button class="link" type="button">Cancelar</button></div>
+  <form id="caixa">
+    <textarea id="texto" rows="1" aria-label="Pergunta" maxlength="20000"></textarea>
+    <div class="controls">
+      <div id="modos" class="segments" role="radiogroup" aria-label="Tamanho da resposta"></div>
+      <button id="esforco" class="choice" type="button" aria-haspopup="listbox"></button>
+      <span class="space"></span>
+      <button id="enviar" type="submit" aria-label="Enviar"></button>
+    </div>
+  </form>
+  <p id="aviso"></p>
+</footer>
+<script src="markdown.js"></script>
+<script src="charts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

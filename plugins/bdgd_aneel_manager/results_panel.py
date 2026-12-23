@@ -22,6 +22,7 @@ from .analyses.results_model import (
     DIMENSIONS, KEY_FIELDS, METRICS, br_number, filter_rows, make_series,
     normalize_rows, selection_manifest, summarize,
 )
+from .ui_kit import item_alignment
 
 SETTINGS = 'bdgd_aneel_manager/results_v1/'
 FIELD_LABELS = {'patamar_consumo': 'Patamar de consumo', 'GRU_TAR': 'Grupo tarifário',
@@ -46,8 +47,8 @@ class MultiSelect(QToolButton):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setPopupMode(QToolButton.InstantPopup)
-        self.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.setMinimumWidth(190)
         menu = QMenu(self)
         container = QWidget()
@@ -78,28 +79,28 @@ class MultiSelect(QToolButton):
         self.search.clear()
         for value in values:
             item = QListWidgetItem(display.get(value, value) if display else value)
-            item.setData(Qt.UserRole, value)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked)
+            item.setData(Qt.ItemDataRole.UserRole, value)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
             self.items.addItem(item)
         self.items.blockSignals(False)
         self._changed()
 
     def values(self):
-        return [self.items.item(i).data(Qt.UserRole) for i in range(self.items.count())
-                if self.items.item(i).checkState() == Qt.Checked]
+        return [self.items.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.items.count())
+                if self.items.item(i).checkState() == Qt.CheckState.Checked]
 
     def set_values(self, values):
         selected = set(values)
         self.items.blockSignals(True)
         for i in range(self.items.count()):
             item = self.items.item(i)
-            item.setCheckState(Qt.Checked if item.data(Qt.UserRole) in selected else Qt.Unchecked)
+            item.setCheckState(Qt.CheckState.Checked if item.data(Qt.ItemDataRole.UserRole) in selected else Qt.CheckState.Unchecked)
         self.items.blockSignals(False)
         self._changed()
 
     def select_all(self, checked=True):
-        self.set_values([self.items.item(i).data(Qt.UserRole) for i in range(self.items.count())] if checked else [])
+        self.set_values([self.items.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.items.count())] if checked else [])
 
     def _search(self, text):
         for i in range(self.items.count()):
@@ -110,7 +111,7 @@ class MultiSelect(QToolButton):
         values = self.values()
         everything = bool(values) and len(values) == self.items.count()
         labels = [self.items.item(i).text() for i in range(self.items.count())
-                  if self.items.item(i).checkState() == Qt.Checked]
+                  if self.items.item(i).checkState() == Qt.CheckState.Checked]
         self.setText('Todos' if everything else
                      (str(len(values)) + ' selecionados' if len(values) > 1 else labels[0] if labels else 'Nenhum'))
         self.setToolTip(', '.join(labels) or 'Nenhuma opção selecionada')
@@ -128,7 +129,7 @@ class PagedTableModel(QAbstractTableModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rows, self.page, self.page_size, self.decimals = [], 0, 100, 2
-        self.sort_column, self.sort_order = 0, Qt.AscendingOrder
+        self.sort_column, self.sort_order = 0, Qt.SortOrder.AscendingOrder
 
     def set_rows(self, rows):
         self.beginResetModel()
@@ -141,10 +142,10 @@ class PagedTableModel(QAbstractTableModel):
         key = TABLE_FIELDS[self.sort_column]
         values = [r for r in self.rows if r[key] is not None]
         missing = [r for r in self.rows if r[key] is None]
-        values.sort(key=lambda r: r[key], reverse=self.sort_order == Qt.DescendingOrder)
+        values.sort(key=lambda r: r[key], reverse=self.sort_order == Qt.SortOrder.DescendingOrder)
         self.rows = values + missing
 
-    def sort(self, column, order=Qt.AscendingOrder):
+    def sort(self, column, order=Qt.SortOrder.AscendingOrder):
         if column < 0:
             return
         self.beginResetModel()
@@ -165,19 +166,19 @@ class PagedTableModel(QAbstractTableModel):
     def columnCount(self, parent=QModelIndex()):
         return len(TABLE_FIELDS) if not parent.isValid() else 0
 
-    def data(self, index, role=Qt.DisplayRole):
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
         row = self.rows[self.page * self.page_size + index.row()]
         value = row[TABLE_FIELDS[index.column()]]
-        if role in (Qt.DisplayRole, Qt.ToolTipRole):
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return br_number(value, self.decimals) if index.column() >= METRIC_START_COLUMN else value
-        if role == Qt.TextAlignmentRole and index.column() >= METRIC_START_COLUMN:
-            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.ItemDataRole.TextAlignmentRole and index.column() >= METRIC_START_COLUMN:
+            return item_alignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         return None
 
-    def headerData(self, section, orientation, role=Qt.DisplayRole):
-        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
             return TABLE_LABELS[section]
         return None
 
@@ -220,7 +221,7 @@ class ResultsPanel(QWidget):
           QHeaderView::section {background:#f3f6fa; padding:7px; border:0; border-bottom:1px solid #dbe3ec; font-weight:600;}
         ''')
         root = QVBoxLayout(self)
-        root.setSizeConstraint(QLayout.SetMinimumSize)
+        root.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
         header = QHBoxLayout()
@@ -240,7 +241,7 @@ class ResultsPanel(QWidget):
         more = QToolButton()
         more.setObjectName('menuButton')
         more.setText('Mais ações')
-        more.setPopupMode(QToolButton.InstantPopup)
+        more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         actions = QMenu(more)
         actions.addAction('Abrir pasta dos resultados', self.openFolderRequested.emit)
         actions.addAction('Adicionar tabelas ao QGIS', self.addTablesRequested.emit)
@@ -249,7 +250,7 @@ class ResultsPanel(QWidget):
         more.setMenu(actions)
         header.addWidget(more)
         root.addLayout(header)
-        splitter = QSplitter(Qt.Horizontal)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
         splitter.setHandleWidth(12)
         root.addWidget(splitter, 1)
@@ -297,7 +298,7 @@ class ResultsPanel(QWidget):
         side.addStretch()
         self.sidebar_scroll = QScrollArea()
         self.sidebar_scroll.setWidgetResizable(True)
-        self.sidebar_scroll.setFrameShape(QFrame.NoFrame)
+        self.sidebar_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.sidebar_scroll.setWidget(sidebar)
         self.sidebar_scroll.setMinimumWidth(215)
         self.sidebar_scroll.setMaximumWidth(280)
@@ -305,7 +306,7 @@ class ResultsPanel(QWidget):
         self.filter_toggle.toggled.connect(self.sidebar_scroll.setVisible)
         main = QWidget()
         center = QVBoxLayout(main)
-        center.setSizeConstraint(QLayout.SetMinimumSize)
+        center.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         center.setContentsMargins(8, 0, 0, 0)
         cards = QHBoxLayout()
         self.cards = {}
@@ -342,8 +343,8 @@ class ResultsPanel(QWidget):
         quality_layout = QVBoxLayout(quality_page)
         self.quality_label = QLabel()
         self.quality_label.setWordWrap(True)
-        self.quality_label.setTextFormat(Qt.RichText)
-        self.quality_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.quality_label.setTextFormat(Qt.TextFormat.RichText)
+        self.quality_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         quality_layout.addWidget(self.quality_label)
         quality_layout.addStretch()
         quality_scroll = QScrollArea()
@@ -387,7 +388,7 @@ class ResultsPanel(QWidget):
     def _build_chart(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setSizeConstraint(QLayout.SetMinimumSize)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         row = QHBoxLayout()
         self.metric = self.combo([(v[0], k) for k, v in METRICS.items()])
         self.frequency = self.combo([('Mensal', 'month'), ('Trimestral', 'quarter'), ('Anual', 'year')])
@@ -414,7 +415,7 @@ class ResultsPanel(QWidget):
         self.figure = Figure(figsize=(8, 4), facecolor='white', constrained_layout=True)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setMinimumHeight(230)
-        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         layout.addWidget(self.canvas, 1)
         toolbar_row = QHBoxLayout()
         self.toolbar = ChartToolbar(self.canvas, page, coordinates=False)
@@ -448,7 +449,7 @@ class ResultsPanel(QWidget):
     def _build_table(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setSizeConstraint(QLayout.SetMinimumSize)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         row = QHBoxLayout()
         self.table_search = QLineEdit()
         self.table_search.setPlaceholderText('Buscar na tabela — não altera os indicadores ou gráficos')
@@ -465,7 +466,7 @@ class ResultsPanel(QWidget):
         row.addWidget(self.decimals)
         self.columns_button = QToolButton()
         self.columns_button.setText('Colunas')
-        self.columns_button.setPopupMode(QToolButton.InstantPopup)
+        self.columns_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self)
         self.column_actions = []
         for index, title in enumerate(TABLE_LABELS):
@@ -486,7 +487,7 @@ class ResultsPanel(QWidget):
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionsMovable(True)
         self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setSelectionBehavior(QTableView.SelectRows)
+        self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.table.setWordWrap(False)
         for i, width in enumerate((72, 140, 78, 175, 105, 190, 120, 140)):
             self.table.setColumnWidth(i, width)
@@ -857,7 +858,7 @@ class ResultsPanel(QWidget):
         return selection_manifest(self.metadata, self.selection(),
                                   dict(self.controls(), table_search=self.table_search.text(),
                                        table_sort=dict(field=TABLE_FIELDS[self.table_model.sort_column],
-                                                       descending=self.table_model.sort_order == Qt.DescendingOrder),
+                                                       descending=self.table_model.sort_order == Qt.SortOrder.DescendingOrder),
                                        chart_limits={'x': list(map(float, self.ax.get_xlim())),
                                                      'y': list(map(float, self.ax.get_ylim()))},
                                        column_order=[TABLE_FIELDS[self.table.horizontalHeader().logicalIndex(i)]

@@ -2,28 +2,43 @@
 from __future__ import annotations
 
 import json
-import re
 
-from qgis.PyQt.QtCore import QSettings, QThread, QTimer, Qt, pyqtSignal
+from qgis.PyQt.QtCore import QItemSelection, QItemSelectionModel, QSettings, QThread, QTimer, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from qgis.core import (
-    Qgis, QgsDataSourceUri, QgsFeedback, QgsGradientColorRamp, QgsHeatmapRenderer,
-    QgsMarkerSymbol, QgsProject, QgsProviderRegistry, QgsSingleSymbolRenderer,
+    Qgis, QgsCoordinateTransform, QgsDataSourceUri, QgsFeedback, QgsGradientColorRamp, QgsHeatmapRenderer,
+    QgsMarkerSymbol, QgsProject, QgsProviderRegistry, QgsRectangle, QgsSingleSymbolRenderer,
     QgsVectorLayer,
 )
 
+from .postgres_catalog import CATALOG_SQL, COPIES_SQL, IMPORTS_SQL, catalog_entries, quote_identifier
 from .semantic_catalog import (
     PROFILES, apply_layer_semantics, display_name, entity_info, matches_profile,
     theme_title,
 )
 from .theme import STATUS_COLORS
-from .ui_kit import Badge, Card, SegmentedControl, StatusLine, field_label, hint
+from .ui_kit import Badge, Card, SegmentedControl, StatusLine, field_label, hint, item_alignment
 
 PREFIX = "bdgd_aneel_manager/postgres/"
+MAX_VISIBLE_FEATURES = 60_000  # Larger layers start switched off: drawing them all at once would freeze the map.
+
+
+def show_extent(iface, layers):
+    """Zoom to layers just added."""
+    canvas, extent = iface.mapCanvas() if iface else None, QgsRectangle()
+    if canvas is None:
+        return
+    for layer in layers:
+        if not layer.extent().isEmpty():
+            transform = QgsCoordinateTransform(layer.crs(), canvas.mapSettings().destinationCrs(), QgsProject.instance())
+            extent.combineExtentWith(transform.transformBoundingBox(layer.extent()))
+    if not extent.isEmpty():
+        canvas.setExtent(extent)
+        canvas.refresh()
 
 
 def br_int(value) -> str:
@@ -32,73 +47,6 @@ def br_int(value) -> str:
         return f"{int(value):,}".replace(",", ".")
     except (TypeError, ValueError):
         return "—"
-CATALOG_SQL = """
-SELECT n.nspname, c.relname, c.reltuples::bigint,
-       COALESCE(g.attname, ''),
-       COALESCE((
-         SELECT string_agg(a.attname, ',' ORDER BY a.attnum)
-         FROM pg_index i JOIN pg_attribute a
-           ON a.attrelid=i.indrelid AND a.attnum=ANY(i.indkey)
-         WHERE i.indrelid=c.oid AND i.indisprimary
-       ), ''),
-       has_table_privilege(c.oid, 'SELECT'),
-       EXISTS (
-         SELECT 1 FROM pg_attribute r
-         WHERE r.attrelid=c.oid AND r.attnum>0 AND NOT r.attisdropped
-           AND lower(r.attname)='pn_con'
-       ),
-       COALESCE((
-         SELECT pg.attname
-         FROM pg_class pc
-         JOIN pg_attribute pg ON pg.attrelid=pc.oid
-           AND pg.attnum>0 AND NOT pg.attisdropped
-           AND pg.atttypid IN (SELECT oid FROM pg_type WHERE typname IN ('geometry','geography'))
-         WHERE pc.relnamespace=n.oid AND lower(pc.relname)='ponnot'
-         ORDER BY pg.attnum LIMIT 1
-       ), '')
-FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-LEFT JOIN pg_attribute g ON g.attrelid=c.oid AND g.attnum>0 AND NOT g.attisdropped
-  AND g.atttypid IN (SELECT oid FROM pg_type WHERE typname IN ('geometry','geography'))
-WHERE c.relkind IN ('r','p')
-  AND n.nspname ~ '^[a-zA-Z0-9_]+_[0-9]{4}$'
-  AND has_schema_privilege(n.oid, 'USAGE')
-ORDER BY n.nspname DESC, c.relname, g.attname
-"""
-
-
-def catalog_entries(rows, imports):
-    """Combine actual relations with optional import provenance."""
-    provenance = {(str(r[0]), str(r[1])): r for r in imports}
-    entries = []
-    for row in rows:
-        schema, table, estimate, geometry, key, readable, *semantic = row
-        references_ponnot = (
-            semantic[0] is True or str(semantic[0]).lower() in ("true", "t", "1")
-        ) if semantic else False
-        ponnot_geometry = str(semantic[1] or '') if len(semantic) > 1 else ''
-        match = re.fullmatch(r"(.+)_(\d{4})", str(schema))
-        if not match:
-            continue
-        logged = provenance.get((str(schema), str(table)))
-        entries.append({
-            "schema": str(schema), "table": str(table),
-            "distributor": str(logged[2]) if logged else match[1].upper(),
-            "year": int(logged[3]) if logged else int(match[2]),
-            "rows": int(logged[5]) if logged and logged[4] == "success" and logged[5] is not None else int(estimate or 0),
-            "count_source": "na importação" if logged and logged[4] == "success" and logged[5] is not None else "estimativa",
-            "status": str(logged[4]) if logged else "sem registro de importação",
-            "geometry": str(geometry or ""), "key": str(key or ""),
-            "references_ponnot": references_ponnot and bool(ponnot_geometry),
-            "ponnot_geometry": ponnot_geometry,
-            "readable": readable is True or str(readable).lower() in ("true", "t", "1"),
-        })
-    return entries
-
-
-def quote_identifier(value):
-    """Quote a PostgreSQL identifier without treating it as SQL text."""
-    return '"' + str(value).replace('"', '""') + '"'
-
 
 def ponnot_spatial_query(entry):
     """Build a lossless one-row-per-source-record spatial query.
@@ -222,6 +170,7 @@ def postgres_density_layer(entry, connection_uri):
 
 class CatalogThread(QThread):
     succeeded = pyqtSignal(object, str)
+    copiesFound = pyqtSignal(object)  # ``[(schema, bytes)]`` of the dev copies left by version 0.22.
     failed = pyqtSignal(str)
 
     def __init__(self, uri, configuration, parent):
@@ -244,16 +193,17 @@ class CatalogThread(QThread):
             )
             if accessible and accessible[0][0]:
                 try:
-                    imports = connection.executeSql(
-                        "SELECT schema_destino,tabela_destino,distribuidora,ano,status,row_count "
-                        "FROM bdgd_admin.import_log", self.feedback
-                    )
+                    imports = connection.executeSql(IMPORTS_SQL, self.feedback)
                 except Exception:
                     note = "Histórico de importação indisponível; nomes de schemas e estimativas utilizados."
             else:
                 note = "Sem histórico de importação; nomes de schemas e estimativas utilizados."
             if not self.isInterruptionRequested():
                 self.succeeded.emit(catalog_entries(rows, imports), note)
+                try:
+                    self.copiesFound.emit([(str(name), int(size)) for name, size in connection.executeSql(COPIES_SQL, self.feedback)])
+                except Exception:
+                    pass  # Only an offer to free space; the catalog is already on screen.
         except Exception:
             if not self.isInterruptionRequested():
                 # Connection exceptions may contain credentials; don't render raw exceptions.
@@ -269,11 +219,14 @@ class CatalogThread(QThread):
 
 class PostgresBrowser(QWidget):
     scopeChanged = pyqtSignal(object)
+    catalogChanged = pyqtSignal()
+    cleanupRequested = pyqtSignal()  # Delete the dev copies left by version 0.22.
 
     def __init__(self, iface, parent=None):
         super().__init__(parent)
         self.iface = iface
         self.entries = []
+        self.copies = []
         self.visible_entries = []
         self.worker = None
         self.pending_connection = None
@@ -303,8 +256,18 @@ class PostgresBrowser(QWidget):
         self.status = StatusLine("Consultando conexões salvas no QGIS…")
         connection.add(self.status)
         root.addWidget(connection)
+        self.copies_card = Card()
+        row = QHBoxLayout()
+        self.copies_status = StatusLine("")
+        row.addWidget(self.copies_status, 1)
+        self.copies_button = QPushButton("Apagar cópias dev…")
+        self.copies_button.clicked.connect(lambda: self.cleanupRequested.emit())
+        row.addWidget(self.copies_button)
+        self.copies_card.add(row)
+        self.copies_card.hide()
+        root.addWidget(self.copies_card)
 
-        splitter = QSplitter(Qt.Horizontal)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
         splitter.setHandleWidth(12)
         root.addWidget(splitter, 1)
@@ -321,7 +284,7 @@ class PostgresBrowser(QWidget):
         self.years_table.itemSelectionChanged.connect(self.populate_tables)
         bases.add(self.years_table, 1)
         year_tools = QHBoxLayout()
-        for text, callback in (("Todos os anos", self.years_table.selectAll),
+        for text, callback in (("Todos os anos", self.select_all_years),
                                ("Ano mais recente", self.select_latest_year)):
             button = QPushButton(text)
             button.setObjectName("ghostAction")
@@ -356,7 +319,7 @@ class PostgresBrowser(QWidget):
         layers.add(self.search_edit)
         self.tables = self.make_table(["Ano", "Camada", "Código BDGD", "Geometria", "Registros¹", "Disponibilidade"])
         self.tables.setMinimumHeight(170)
-        self.tables.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.tables.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.tables.horizontalHeader().setStretchLastSection(False)
         self.tables.itemSelectionChanged.connect(self.selection_changed)
         layers.add(self.tables, 1)
@@ -368,7 +331,7 @@ class PostgresBrowser(QWidget):
         splitter.addWidget(layers)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([330, 820])
+        splitter.setSizes([390, 760])
 
         actions = QFrame()
         actions.setObjectName("actionBar")
@@ -394,17 +357,33 @@ class PostgresBrowser(QWidget):
     def make_table(headers):
         table = QTableWidget(0, len(headers))
         table.setHorizontalHeaderLabels(headers)
-        table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        table.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.verticalHeader().hide()
         table.verticalHeader().setDefaultSectionSize(28)
         table.setAlternatingRowColors(True)
         table.setShowGrid(False)
         table.setWordWrap(False)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         table.horizontalHeader().setStretchLastSection(True)
         return table
+
+    @staticmethod
+    def _hold(table):
+        """Fill a table without measuring its columns again at every cell; returns what ends it."""
+        header, automatic = table.horizontalHeader(), QHeaderView.ResizeMode.ResizeToContents
+        columns = [column for column in range(table.columnCount()) if header.sectionResizeMode(column) == automatic]
+        table.setUpdatesEnabled(False)
+        for column in columns:
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+
+        def restore():
+            for column in columns:
+                header.setSectionResizeMode(column, automatic)
+            table.setUpdatesEnabled(True)
+
+        return restore
 
     @staticmethod
     def _status_item(text, kind):
@@ -438,7 +417,7 @@ class PostgresBrowser(QWidget):
         self.populate_years()
         name = self.connection_combo.currentText()
         if not name:
-            self.status.setText("O banco local está sendo preparado automaticamente. Você também pode usar Arquivos da ANEEL.")
+            self.status.setText("O banco local está sendo preparado. As bases baixadas no Catálogo BDGD não dependem dele.")
             return
         try:
             connection = QgsProviderRegistry.instance().providerMetadata("postgres").findConnection(name)
@@ -447,6 +426,7 @@ class PostgresBrowser(QWidget):
             self.connection_uri = uri.uri(False)
             self.worker = CatalogThread(self.connection_uri, connection.configuration(), self)
             self.worker.succeeded.connect(self.catalog_loaded)
+            self.worker.copiesFound.connect(self.show_copies)
             self.worker.failed.connect(self.status.setText)
             self.worker.finished.connect(self.query_finished)
             self.connection_combo.setEnabled(False)
@@ -511,7 +491,29 @@ class PostgresBrowser(QWidget):
                 "warning" if note else "success",
             )
         else:
-            self.status.setText("Banco pronto. Ainda não há bases importadas. Use Arquivos da ANEEL para baixar e explorar as bases públicas.", "warning")
+            self.status.setText("Banco pronto. Ainda não há bases importadas. Baixe uma no Catálogo BDGD e escolha PostgreSQL.", "warning")
+        self.catalogChanged.emit()
+
+    def show_copies(self, copies):
+        """Offer back the space of the dev copies, which nothing uses since version 0.23."""
+        self.copies = list(copies)
+        size = sum(size for _, size in self.copies) / 1024**3
+        amount = f"{size:.0f}" if size >= 10 else f"{size:.1f}".replace(".", ",")
+        self.copies_status.setText(f"{len(self.copies)} cópia(s) dev da versão 0.22 ocupam {amount} GiB. O plugin não as usa mais: "
+                                   "as consultas leem só a base original.", "info")
+        self.copies_card.setVisible(bool(self.copies))
+
+    def select_all_years(self):
+        self.years_table.selectAll()
+
+    def imported_bases(self):
+        """``{base name: schema}``, such as ``CHESP_2025: chesp_2025``."""
+        return {f'{entry["distributor"]}_{entry["year"]}'.upper(): entry["schema"] for entry in self.entries}
+
+    def show_schemas(self, distributor, schemas):
+        """Select a base, now or as soon as the catalog is read again."""
+        self.settings.setValue(PREFIX + "distributor", distributor)
+        self.settings.setValue(PREFIX + "schemas/" + distributor, json.dumps(list(schemas)))
 
     def select_latest_year(self):
         if self.years_table.rowCount():
@@ -520,26 +522,28 @@ class PostgresBrowser(QWidget):
 
     def populate_years(self, *_):
         distributor = self.distributor_combo.currentText()
-        bases = sorted({(e["year"], e["schema"]) for e in self.entries if e["distributor"] == distributor}, reverse=True)
+        bases = sorted({(-e["year"], e["schema"]) for e in self.entries if e["distributor"] == distributor})
         try:
-            saved = json.loads(self.settings.value(PREFIX + "years/" + distributor, "[]"))
+            saved = json.loads(self.settings.value(PREFIX + "schemas/" + distributor, "[]"))
         except (ValueError, TypeError):
             saved = []
         self.years_table.blockSignals(True)
+        restore = self._hold(self.years_table)
         self.years_table.setRowCount(len(bases))
         for index, (year, schema) in enumerate(bases):
             entries = [e for e in self.entries if e["schema"] == schema and e["distributor"] == distributor]
             states = {e["status"] for e in entries}
             complete = states == {"success"}
             status = "● Concluída" if complete else "● Verificar: " + ", ".join(sorted(states))
-            values = [str(year), schema, str(len({e["table"] for e in entries})), status]
+            values = [str(-year), schema, str(len({e["table"] for e in entries})), status]
             for col, value in enumerate(values):
                 item = self._status_item(value, "success" if complete else "warning") if col == 3 else QTableWidgetItem(value)
                 self.years_table.setItem(index, col, item)
-                if year in saved or (not saved and index == 0):
+                if schema in saved or (not saved and index == 0):
                     item.setSelected(True)
         if bases and not self.years_table.selectedItems():
             self.years_table.selectRow(0)
+        restore()
         self.years_table.blockSignals(False)
         self.populate_tables()
 
@@ -563,6 +567,8 @@ class PostgresBrowser(QWidget):
                 display_name(e["table"]) + " " + entity_info(e["table"])["description"] + " " + e["table"]
             ).casefold())
         ]
+        self.tables.blockSignals(True)
+        restore = self._hold(self.tables)
         self.tables.setRowCount(len(self.visible_entries))
         for row, entry in enumerate(self.visible_entries):
             available, kind = ("● Disponível", "success") if entry["readable"] else ("● Sem permissão SELECT", "danger")
@@ -573,7 +579,7 @@ class PostgresBrowser(QWidget):
             if entry["geometry"]:
                 geometry = "Espacial"
             elif entry.get("references_ponnot"):
-                geometry = 'PONNOT · densidade ↔ registros'
+                geometry = 'Pelo PONNOT'
             else:
                 geometry = "Não espacial"
             values = [str(entry["year"]), info["name"], info["code"], geometry,
@@ -587,11 +593,13 @@ class PostgresBrowser(QWidget):
             for col, value in enumerate(values):
                 cell = self._status_item(value, kind) if col == 5 else QTableWidgetItem(value)
                 if col == 4:
-                    cell.setTextAlignment(int(Qt.AlignRight | Qt.AlignVCenter))
+                    cell.setTextAlignment(item_alignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter))
                     cell.setToolTip(f'Contagem {entry["count_source"]}.')
                 else:
                     cell.setToolTip(tip)
                 self.tables.setItem(row, col, cell)
+        restore()
+        self.tables.blockSignals(False)
         years = ", ".join(map(str, sorted(scope["years"])))
         self.scope_label.setText(
             f'{scope["distributor"]} · {len(scope["years"])} ano(s): {years}'
@@ -600,7 +608,7 @@ class PostgresBrowser(QWidget):
         self.layer_count_badge.set_status(f'{br_int(len(self.visible_entries))} camadas', "info")
         if scope["distributor"] and scope["connection"]:
             self.settings.setValue(PREFIX + "distributor", scope["distributor"])
-            self.settings.setValue(PREFIX + "years/" + scope["distributor"], json.dumps(scope["years"]))
+            self.settings.setValue(PREFIX + "schemas/" + scope["distributor"], json.dumps(scope["schemas"]))
         # Searching only filters the list; the analysis scope is unchanged.
         key = (scope["connection"], scope["distributor"], tuple(scope["years"]), tuple(scope["schemas"]))
         if key != self._last_scope:
@@ -613,14 +621,12 @@ class PostgresBrowser(QWidget):
             return
         profile = self.profile_combo.currentData() or 'essential'
         self.profile_note.setText(PROFILES[profile]["description"])
-        self.tables.clearSelection()
+        chosen, model, last = QItemSelection(), self.tables.model(), self.tables.columnCount() - 1
         for row, entry in enumerate(self.visible_entries):
             if matches_profile(entry["table"], profile):
-                for column in range(self.tables.columnCount()):
-                    item = self.tables.item(row, column)
-                    if item:
-                        item.setSelected(True)
-        self.update_add_button()
+                chosen.select(model.index(row, 0), model.index(row, last))
+        self.tables.selectionModel().select(chosen, QItemSelectionModel.SelectionFlag.ClearAndSelect)  # At once, not cell by cell.
+        self.selection_changed()
 
     def selection_changed(self):
         rows = sorted({index.row() for index in self.tables.selectedIndexes()})
@@ -653,13 +659,13 @@ class PostgresBrowser(QWidget):
             else:
                 years = sorted({self.visible_entries[i]["year"] for i in indexes if i < len(self.visible_entries)})
                 text = (f"<b>{len(indexes)}</b> camada(s) selecionada(s) em {len(years)} ano(s). "
-                        "Entram ocultas e organizadas por tema.")
+                        "Entram organizadas por tema; as muito grandes, desligadas.")
                 if blocked:
                     text += f" <span style='color:#b42318;'>{len(blocked)} indisponível(is) na seleção.</span>"
                 self.selection_label.setText(text)
 
     def add_selected(self):
-        added, georeferenced, existing, failed = 0, 0, 0, []
+        added, georeferenced, existing, failed, shown = 0, 0, 0, [], []
         project = QgsProject.instance()
         tree = project.layerTreeRoot()
         for index in sorted({i.row() for i in self.tables.selectedIndexes()}):
@@ -733,9 +739,15 @@ class PostgresBrowser(QWidget):
             apply_layer_semantics(layer, entry["table"])
             layer.setCustomProperty("bdgd/postgres_identity", identity)
             layer.setCustomProperty("bdgd/schema", entry["schema"])
+            if entry.get("protected"):
+                layer.setReadOnly(True)  # The database refuses changes to it as well.
             project.addMapLayer(layer, False)
-            semantic_group.addLayer(layer).setItemVisibilityChecked(False)
+            visible = bool(entry["geometry"]) and 0 <= entry["rows"] <= MAX_VISIBLE_FEATURES
+            semantic_group.addLayer(layer).setItemVisibilityChecked(visible)
+            if visible:
+                shown.append(layer)
             added += 1
+        show_extent(self.iface, shown)
         message = f"{added} representação(ões) adicionada(s) por tema; {existing} já estavam no projeto."
         if georeferenced:
             message += (

@@ -27,9 +27,11 @@ from zipfile import ZipFile
 PG_VERSION = '17'
 PG_URL = 'https://get.enterprisedb.com/postgresql/postgresql-17.11-4-windows-x64-binaries.zip'
 PG_SHA256 = 'b9424ee7bc60b52450ff910a3630225df32e633f3cb29c1d126d9299d59aea28'
-POSTGIS_URLS = (
-    'https://download.osgeo.org/postgis/windows/pg17/postgis-bundle-pg17-3.6.2x64.zip',
-    'https://ftp2.osuosl.org/pub/osgeo/download/postgis/windows/pg17/postgis-bundle-pg17-3.6.2x64.zip',
+# OSGeo moves a bundle to archive/ when a newer PostGIS is published, so both places are tried.
+POSTGIS_URLS = tuple(
+    f'{mirror}/postgis/windows/pg17/{folder}postgis-bundle-pg17-3.6.2x64.zip'
+    for folder in ('archive/', '')
+    for mirror in ('https://download.osgeo.org', 'https://ftp2.osuosl.org/pub/osgeo/download')
 )
 # Publisher's HTTPS checksum; a SHA-256 pin is also checked after release testing.
 POSTGIS_MD5 = 'faca768cc580c4ab2eef621be05b408e'
@@ -61,6 +63,30 @@ def atomic_text(path, text):
     temporary = path.with_name(path.name + '.tmp')
     temporary.write_text(text, encoding='utf-8')
     os.replace(temporary, path)
+
+
+def move_folder(source, target, seconds=30):
+    """Rename a new folder, waiting for an antivirus that is still reading its files."""
+    limit = time.monotonic() + seconds
+    while True:
+        try:
+            Path(source).rename(target)
+            return
+        except PermissionError:
+            if time.monotonic() > limit:
+                raise DatabaseError('Outro programa, talvez o antivírus, está usando os arquivos do banco. Aguarde um minuto e clique '
+                                    'em Tentar novamente.') from None
+            time.sleep(0.5)
+
+
+def fixed_drive(path):
+    """True for an internal NTFS/ReFS drive, the only kind safe for a database."""
+    import ctypes
+    root = str(Path(path).resolve().drive) + '\\'
+    name = ctypes.create_unicode_buffer(64)
+    kernel = ctypes.windll.kernel32
+    found = kernel.GetVolumeInformationW(ctypes.c_wchar_p(root), None, 0, None, None, None, name, len(name))
+    return kernel.GetDriveTypeW(ctypes.c_wchar_p(root)) == 3 and bool(found) and name.value.upper() in ('NTFS', 'REFS')
 
 
 @contextmanager
@@ -229,6 +255,7 @@ class ManagedDatabase:
         if valid():
             return target
         temporary = target.with_suffix('.part')
+        failures = []
         for url in urls:
             self.check_cancelled()
             try:
@@ -254,9 +281,16 @@ class ManagedDatabase:
                 return target
             except PreparationCancelled:
                 raise
-            except (urllib.error.URLError, OSError, DatabaseError):
-                continue
-        raise DatabaseError('Não foi possível baixar os componentes do banco. Verifique a internet ou o proxy e clique em Tentar novamente. Arquivos da ANEEL continuam disponíveis.')
+            except (urllib.error.URLError, OSError, DatabaseError) as error:
+                failures.append(error)
+        if any(isinstance(error, DatabaseError) for error in failures):
+            reason = 'O pacote recebido não passou na verificação de integridade e foi descartado. Clique em Tentar novamente.'
+        elif all(isinstance(error, urllib.error.HTTPError) and error.code in (404, 410) for error in failures):
+            reason = (f'O fornecedor não oferece mais o pacote {name} no endereço conhecido. Sua internet está funcionando: '
+                      'atualize o complemento ou relate o problema em github.com/LksR02/Explorador_BDGD/issues.')
+        else:
+            reason = 'Verifique a internet ou o proxy e clique em Tentar novamente.'
+        raise DatabaseError(f'Não foi possível baixar os componentes do banco. {reason} Arquivos da ANEEL continuam disponíveis.')
 
     def _install_runtime(self):
         if self.state['legacy']:
@@ -275,7 +309,7 @@ class ManagedDatabase:
         if runtime.exists():
             # Never delete a directory possibly containing user files/data.
             raise DatabaseError('A pasta dos componentes está incompleta. Os dados foram preservados; consulte o suporte.')
-        staging.rename(runtime)
+        move_folder(staging, runtime)
         if not self._runtime_valid():
             raise DatabaseError('Pacote incompatível: componentes de PostgreSQL/PostGIS ausentes.')
 
@@ -310,6 +344,10 @@ class ManagedDatabase:
     def _initialize(self):
         data = Path(self.state['data'])
         version = data / 'PG_VERSION'
+        if self.state.get('moved') and not version.exists():
+            # Creating an empty database here would look like losing everything.
+            raise DatabaseError(f'O banco foi movido para {data}, mas essa pasta não está acessível. Conecte a unidade e clique em '
+                                'Tentar novamente.')
         password_file = Path(self.state['password_file'])
         if version.exists():
             if version.read_text().strip() != PG_VERSION:
@@ -340,7 +378,7 @@ class ManagedDatabase:
         # Empty data directory from an earlier attempt can be removed safely.
         if data.exists():
             data.rmdir()
-        staging.rename(data)
+        move_folder(staging, data)
 
     @staticmethod
     def _protect_directory(path):
@@ -369,6 +407,150 @@ class ManagedDatabase:
             if content != old:
                 atomic_text(self.passfile, content)
 
+    # ------------------------------------------------------------ other drive
+    def location(self):
+        """Folder of the data and of the copy left by a move, if any; None before installation."""
+        if not (self.root / 'state.json').exists():
+            return None
+        state = self._load_state()
+        return {'data': state['data'], 'previous': state.get('previous_data', ''), 'legacy': state['legacy'],
+                **{key: state[key] for key in ('host', 'port', 'database', 'username')}}
+
+    def move(self, folder):
+        """Take the databases to another folder; the current one is used until the copy is proved good."""
+        target = Path(folder) / 'ExploradorBDGD' / 'postgres' / 'data'
+        with file_lock(self.root / '.prepare.lock', self.cancelled, self.progress):
+            self.check_cancelled()
+            self.state = self._load_state()
+            source = Path(self.state['data'])
+            files, size = self._check_move(source, target)
+            staging = target.with_name('data.movendo')
+            created = not target.parent.exists()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if created:
+                self._protect_directory(target.parent)
+            if staging.exists():
+                shutil.rmtree(staging)  # Left by an interrupted move; the original was never touched.
+            self._start()
+            before = self._contents()
+            self.progress('Desligando o banco para copiar…', -1)
+            self._stop()
+            try:
+                self._copy(source, staging, files, size)
+                if target.exists():
+                    target.rmdir()  # Verified to be empty.
+                move_folder(staging, target)
+                self.state['data'] = str(target)
+                self.progress('Ligando o banco na nova pasta…', -1)
+                self._start()
+                if self._contents() != before:
+                    raise DatabaseError('O banco copiado não mostrou o mesmo conteúdo.')
+            except Exception as error:
+                self._return_to(source, target, staging)
+                if isinstance(error, PreparationCancelled):
+                    raise PreparationCancelled(f'Mudança cancelada. O banco continua em {source}, sem alterações.') from None
+                if isinstance(error, DatabaseError):
+                    raise DatabaseError(f'{error} O banco continua em {source}, sem alterações.') from None
+                raise DatabaseError(f'Não foi possível copiar o banco para {target.drive}. Ele continua em {source}, sem alterações.') from None
+            self.state.update(moved=True, previous_data=str(source))
+            self._save_state()
+        self.progress('Banco movido e conferido.', 100)
+        return {k: self.state[k] for k in ('host', 'port', 'database', 'username', 'runtime', 'data')} | {
+            'connection_name': CONNECTION_NAME, 'legacy_root': '', 'previous': str(source)}
+
+    def delete_previous(self):
+        """Free the space of the folder used before the move; returns the bytes released."""
+        with file_lock(self.root / '.prepare.lock', self.cancelled, self.progress):
+            self.state = self._load_state()
+            old, current = Path(self.state.get('previous_data') or '.').resolve(), Path(self.state['data']).resolve()
+            if not self.state.get('previous_data') or not (old / 'PG_VERSION').is_file():
+                raise DatabaseError('A cópia antiga não existe mais.')
+            if old == current or old in current.parents or current in old.parents or not (current / 'PG_VERSION').is_file():
+                raise DatabaseError('A cópia antiga não pode ser apagada com segurança.')
+            self._start()  # Confirms that the database answers from the new folder.
+            if self._command('pg_ctl', ['-D', old, 'status'], checked=False)[0] == 0:
+                raise DatabaseError('A cópia antiga está em uso e não foi apagada.')
+            self.progress('Apagando a cópia antiga…', -1)
+            size = sum(path.stat().st_size for path in old.rglob('*') if path.is_file())
+            shutil.rmtree(old)
+            self.state.pop('previous_data')
+            self._save_state()
+        return size
+
+    def _check_move(self, source, target):
+        if self.state['legacy']:
+            raise DatabaseError('Este banco pertence a uma instalação portátil anterior e não pode ser movido pelo complemento.')
+        if not (source / 'PG_VERSION').is_file():
+            raise DatabaseError('O banco atual não foi encontrado.')
+        if source.resolve() == target.resolve() or source.resolve() in target.resolve().parents:
+            raise DatabaseError('O banco já está nessa pasta. Escolha outra.')
+        if not fixed_drive(target):
+            raise DatabaseError('Escolha uma unidade interna formatada em NTFS. Unidades de rede ou removíveis podem corromper o banco.')
+        if target.exists() and any(target.iterdir()):
+            raise DatabaseError(f'Já existe conteúdo em {target}. Nada foi alterado; escolha outra pasta.')
+        if any((source / 'pg_tblspc').iterdir()):
+            raise DatabaseError('Este banco usa tablespaces próprios e precisa ser movido manualmente.')
+        files = [path for path in source.rglob('*') if path.is_file()]
+        size = sum(path.stat().st_size for path in files)
+        existing = next(parent for parent in target.parents if parent.exists())
+        needed, free = size + 2 * 1024**3, shutil.disk_usage(existing).free
+        if free < needed:
+            raise DatabaseError(f'São necessários {needed / 1024**3:.1f} GiB livres em {target.drive}; há {free / 1024**3:.1f} GiB.')
+        return files, size
+
+    def _copy(self, source, staging, files, size):
+        """Copy every file and read it back, comparing checksums."""
+        staging.mkdir()
+        for folder in source.rglob('*'):
+            if folder.is_dir():  # PostgreSQL needs its empty folders too.
+                (staging / folder.relative_to(source)).mkdir(parents=True, exist_ok=True)
+        done, last = 0, 0.0
+        for path in files:
+            if path.name in ('postmaster.pid', 'postmaster.opts') or not path.exists():
+                continue
+            copy, digests = staging / path.relative_to(source), []
+            for reading, writing in ((path, copy), (copy, None)):
+                digest = hashlib.blake2b()
+                with reading.open('rb') as origin, (writing.open('wb') if writing else open(os.devnull, 'wb')) as output:
+                    while chunk := origin.read(4 * 1024 * 1024):
+                        self.check_cancelled()
+                        digest.update(chunk)
+                        output.write(chunk)
+                        done += len(chunk)
+                        if time.monotonic() - last > 0.3:
+                            last = time.monotonic()
+                            self.progress(f'Copiando e conferindo o banco: {done / 2 / 1024**3:.1f} de {size / 1024**3:.1f} GiB',
+                                          min(99, int(done * 50 / max(size, 1))))
+                    if writing:
+                        output.flush()
+                        os.fsync(output.fileno())
+                digests.append(digest.digest())
+            if digests[0] != digests[1]:
+                raise DatabaseError(f'O arquivo {path.name} chegou diferente à nova unidade.')
+
+    def _return_to(self, source, target, staging):
+        """Undo a move: remove only the copy just made and turn the database on where it was."""
+        self._stop(checked=False)
+        self.state['data'] = str(source)
+        for folder in (staging, target):
+            if folder.exists() and folder.resolve() != source.resolve():
+                shutil.rmtree(folder, ignore_errors=True)
+        try:
+            self._start()
+            self._save_state()
+        except DatabaseError:
+            pass  # The next opening starts it; the files were not touched.
+
+    def _stop(self, checked=True):
+        data = self.state['data']
+        if self._command('pg_ctl', ['-D', data, 'status'], checked=False)[0] == 0:
+            self._command('pg_ctl', ['-D', data, '-m', 'fast', '-w', '-t', '120', 'stop'], timeout=130, checked=checked)
+
+    def _contents(self):
+        """Schemas and number of tables, compared before and after a move."""
+        return self._sql("SELECT n.nspname, count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                         "WHERE c.relkind IN ('r', 'i', 'S') GROUP BY 1 ORDER BY 1")
+
     def _start(self):
         data = Path(self.state['data'])
         status, _ = self._command('pg_ctl', ['-D', data, 'status'], checked=False)
@@ -396,6 +578,7 @@ class ManagedDatabase:
         if self._sql("SELECT 1 FROM pg_database WHERE datname='bdgd'", 'postgres') != '1':
             self._sql('CREATE DATABASE bdgd', 'postgres')
         self._sql('CREATE EXTENSION IF NOT EXISTS postgis')
+        self._sql('CREATE EXTENSION IF NOT EXISTS unaccent SCHEMA public')  # The server's own rules do not know accented capitals.
         self._sql('SELECT PostGIS_Version()')
         self._sql('''CREATE SCHEMA IF NOT EXISTS bdgd_admin;
           CREATE TABLE IF NOT EXISTS bdgd_admin.import_log (

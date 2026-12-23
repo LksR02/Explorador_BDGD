@@ -18,7 +18,7 @@ class ResultsPanelTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.panel = ResultsPanel(settings=QSettings(str(Path(self.tmp.name) / 'prefs.ini'), QSettings.IniFormat))
+        self.panel = ResultsPanel(settings=QSettings(str(Path(self.tmp.name) / 'prefs.ini'), QSettings.Format.IniFormat))
         rows = [dict(ano_mes=f'{2023 + i // 12}-{i % 12 + 1:02d}', energia=(i + 1) * 10,
                      clientes=10, MUNICIPIO='A', GRU_TAR='B1', patamar_consumo='100_500',
                      TIP_CC='RES-Tipo01' if i % 2 == 0 else 'RES-Tipo02',
@@ -46,7 +46,7 @@ class ResultsPanelTests(unittest.TestCase):
         model = self.panel.table_model
         model.page_size = 5
         energy_column = TABLE_FIELDS.index('energia')
-        model.sort(energy_column, Qt.DescendingOrder)
+        model.sort(energy_column, Qt.SortOrder.DescendingOrder)
         self.assertEqual(model.rows[0]['energia'], 240)
         model.set_page(1)
         self.assertEqual(model.data(model.index(0, energy_column)), '190,00')
@@ -112,7 +112,7 @@ class ResultsPanelTests(unittest.TestCase):
         self.assertEqual(sum(action.isChecked() for action in self.panel.column_actions), 1)
 
     def test_manifest_records_sort_and_column_order(self):
-        self.panel.table_model.sort(TABLE_FIELDS.index('energia'), Qt.DescendingOrder)
+        self.panel.table_model.sort(TABLE_FIELDS.index('energia'), Qt.SortOrder.DescendingOrder)
         self.panel.table.horizontalHeader().moveSection(0, 3)
         controls = self.panel.manifest()['controls']
         self.assertTrue(controls['table_sort']['descending'])
