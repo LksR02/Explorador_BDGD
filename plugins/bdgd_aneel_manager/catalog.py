@@ -4,8 +4,9 @@ import csv
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
+from typing import Iterable
 
 
 GENERIC_TAGS = {"BDGD", "SIG-R", "DISTRIBUICAO", "DISTRIBUIÇÃO", "EXTRA"}
@@ -78,6 +79,25 @@ def load_catalog(path: str | Path) -> list[CatalogItem]:
             last_error = exc
     if rows is None:
         raise last_error or ValueError("Catálogo inválido")
+    return newest_items(rows)
+
+
+def online_rows(results: Iterable[dict]) -> list[dict[str, str]]:
+    """ArcGIS search results in the same shape as the rows of the CSV catalog."""
+    rows = []
+    for item in results:
+        if not re.fullmatch(r"[0-9a-f]{32}", str(item.get("id"))):
+            continue
+        published = datetime.fromtimestamp((item.get("modified") or 0) / 1000, timezone.utc)
+        rows.append({
+            "id": item["id"], "type": item.get("type") or "", "title": item.get("title") or "",
+            "tags": ",".join(item.get("tags") or []), "modified": format_datetime(published, usegmt=True),
+        })
+    return rows
+
+
+def newest_items(rows: Iterable[dict[str, str]]) -> list[CatalogItem]:
+    """Latest publication of each distributor and year."""
     newest: dict[tuple[str, int], CatalogItem] = {}
     for row in rows:
         item = parse_row(row)

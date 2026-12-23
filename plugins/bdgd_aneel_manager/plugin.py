@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -22,11 +23,14 @@ from qgis.core import (
     QgsDataSourceUri, QgsNetworkAccessManager, QgsProject, QgsProviderRegistry, QgsVectorLayer,
 )
 
-from .catalog import CatalogItem, load_catalog
-from .storage import find_gdb, read_state, safe_extract, write_state
-from .postgres_browser import PostgresBrowser, br_int
-from .database_worker import DatabasePreparationThread
-from .managed_database import CONNECTION_NAME
+from .catalog import CatalogItem, load_catalog, newest_items
+from .online_catalog import MAX_AGE_SECONDS, OnlineCatalog
+from .storage import DEFAULT_STORAGE, STORAGE_SETTING, find_gdb, read_state, safe_extract, write_state
+from .postgres_browser import MAX_VISIBLE_FEATURES, PostgresBrowser, br_int, show_extent
+from .postgres_catalog import DEV_SUFFIX
+from .database_worker import DatabasePreparationThread, ImportThread, MoveThread
+from .destination_dialog import DestinationDialog
+from .managed_database import CONNECTION_NAME, DatabaseError, ManagedDatabase, default_root
 from .semantic_catalog import (
     PROFILES, apply_layer_semantics, matches_profile, theme_title,
 )
@@ -38,15 +42,14 @@ from .ui_kit import (
 
 
 DEFAULT_CATALOG = str(Path.home() / "Downloads" / "Agência Nacional de Energia Elétrica.csv")
-DEFAULT_STORAGE = str(Path.home() / "Documents" / "BDGD_ANEEL")
 PLUGIN_DIR = Path(__file__).resolve().parent
 UI_SETTINGS = "bdgd_aneel_manager/ui/"
 
 PAGE_DATA, PAGE_ANALYSIS, PAGE_PROGRESS, PAGE_RESULTS = range(4)
 PAGES = (
-    ("Escolher dados", "Fonte, distribuidora, anos e camadas do mapa.",
-     "Escolha a origem das bases, os anos de interesse e quais camadas levar ao mapa. "
-     "Nomes acessíveis convivem com os códigos oficiais da BDGD."),
+    ("Escolher dados", "Catálogo da ANEEL, download e uso das bases.",
+     "Escolha a distribuidora e o ano no catálogo. Depois de baixar, use a base direto do arquivo ou "
+     "importe para o PostgreSQL, com uma versão original e uma dev."),
     ("Definir análise", "Período, método e níveis de saída.",
      "Configure o período, a amostragem e os níveis agregados. O resumo à direita mostra "
      "a estimativa e tudo o que falta antes de executar."),
@@ -82,8 +85,8 @@ def format_publication_date(raw: str) -> str:
         return raw
 
 
-def plugin_icon() -> QIcon:
-    path = PLUGIN_DIR / "icon.svg"
+def plugin_icon(name: str = "icon.svg") -> QIcon:
+    path = PLUGIN_DIR / name
     return QIcon(str(path)) if path.exists() else QIcon()
 
 
@@ -163,10 +166,18 @@ class AnalysisThread(QThread):
 
 
 class BdgdDialog(QDialog):
+    assistantRequested = pyqtSignal()
+    storageChanged = pyqtSignal()
+    databaseStopping = pyqtSignal()
+    baseDownloaded = pyqtSignal(str)
+    localChosen = pyqtSignal(list)  # Downloaded bases to prepare for the AI.
+    databaseChanged = pyqtSignal(str)  # Connection whose bases were read again.
+
     def __init__(self, iface, parent=None):
         super().__init__(parent)
         self.iface = iface
         self.items: list[CatalogItem] = []
+        self.head_reply = None
         self.current_reply = None
         self.output_file = None
         self.extract_thread = None
@@ -176,6 +187,11 @@ class BdgdDialog(QDialog):
         self.selected_item: CatalogItem | None = None
         self.sync_queue: list[CatalogItem] = []
         self.sync_total = 0
+        self.synced: list[str] = []
+        self.import_thread = None
+        self.move_thread = None
+        self.pending_import: list = []
+        self.schemas_to_open: list[str] = []
         self.analysis_clock = QElapsedTimer()
         self.analysis_timer = QTimer(self)
         self.analysis_timer.timeout.connect(self._update_elapsed)
@@ -192,9 +208,12 @@ class BdgdDialog(QDialog):
         self._analysis_block_reason = ""
         self._results_scope_key = None
         self.ui_settings = QSettings()
+        self.online_catalog = OnlineCatalog(default_root().parent / "catalogo_aneel.json", self)
+        self.online_catalog.loaded.connect(self._online_catalog_loaded)
+        self.online_catalog.failed.connect(self._online_catalog_failed)
         self.setWindowTitle("Explorador BDGD")
         self.setWindowIcon(plugin_icon())
-        self.setWindowFlags(self.windowFlags() | Qt.WindowMinMaxButtonsHint)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint)
         self.setSizeGripEnabled(True)
         self.setMinimumSize(720, 480)
         self.resize(1280, 820)
@@ -250,7 +269,7 @@ class BdgdDialog(QDialog):
         self._build_results_tab()
         self.postgres_browser.scopeChanged.connect(self._source_changed)
         self.base_sources.currentChanged.connect(self._source_changed)
-        self.base_sources.currentChanged.connect(self._remember_source)
+        self.base_sources.currentChanged.connect(self._prepare_source)
 
         status_bar = QFrame()
         status_bar.setObjectName("statusBar")
@@ -284,13 +303,19 @@ class BdgdDialog(QDialog):
         titles.addWidget(self.page_eyebrow)
         titles.addWidget(self.page_title)
         row.addLayout(titles, 1)
+        self.assistant_button = QPushButton(plugin_icon("assistant.svg"), "Perguntar à IA")
+        self.assistant_button.setAutoDefault(False)  # Enter in a field must not leave this window.
+        self.assistant_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.assistant_button.setToolTip("Fechar esta janela e conversar com as bases no painel do QGIS")
+        self.assistant_button.clicked.connect(lambda: self.assistantRequested.emit())
+        row.addWidget(self.assistant_button, 0, Qt.AlignmentFlag.AlignTop)
         self.fullscreen_button = QToolButton()
         self.fullscreen_button.setObjectName("iconButton")
         self.fullscreen_button.setText("Tela cheia")
         self.fullscreen_button.setCheckable(True)
         self.fullscreen_button.setToolTip("Alternar entre janela ajustável e tela cheia (F11; Esc para sair)")
         self.fullscreen_button.toggled.connect(self.toggle_fullscreen)
-        row.addWidget(self.fullscreen_button, 0, Qt.AlignTop)
+        row.addWidget(self.fullscreen_button, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(row)
         row = QHBoxLayout()
         row.setSpacing(6)
@@ -307,10 +332,10 @@ class BdgdDialog(QDialog):
         ):
             chip = QToolButton()
             chip.setObjectName("contextChip")
-            chip.setCursor(Qt.PointingHandCursor)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
             chip.setToolTip(tip)
             chip.clicked.connect(lambda _, page=target: self._go_to_page(page))
-            row.addWidget(chip, 0, Qt.AlignVCenter)
+            row.addWidget(chip, 0, Qt.AlignmentFlag.AlignVCenter)
             self.context_chips[key] = chip
         layout.addLayout(row)
         return bar
@@ -330,8 +355,8 @@ class BdgdDialog(QDialog):
         """Keep a form usable when the dialog is made smaller."""
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setMinimumSize(0, 0)
         page.setMinimumSize(0, 0)
         scroll.setWidget(page)
@@ -381,7 +406,7 @@ class BdgdDialog(QDialog):
             QTimer.singleShot(0, self._fit_available_screen)
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Escape and self.isFullScreen():
+        if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
             self.fullscreen_button.setChecked(False)
             event.accept()
             return
@@ -400,7 +425,7 @@ class BdgdDialog(QDialog):
         root = QVBoxLayout(page)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
-        database = Card()
+        database = self.database_card = Card()
         database_row = QHBoxLayout()
         self.database_status = StatusLine("Preparando o banco local automaticamente…")
         database_row.addWidget(self.database_status, 1)
@@ -417,8 +442,8 @@ class BdgdDialog(QDialog):
         root.addWidget(database)
         switch_row = QHBoxLayout()
         self.source_switch = SegmentedControl([
-            ("Banco PostgreSQL", "Bases importadas no PostgreSQL local; consulta rápida e camadas por tema."),
-            ("Arquivos da ANEEL", "Baixa as geodatabases publicadas pela ANEEL e trabalha com os arquivos locais."),
+            ("Catálogo BDGD", "Todas as bases publicadas pela ANEEL: baixe e escolha como usar."),
+            ("Meu PostgreSQL", "Bases já importadas, nas versões original e dev; camadas por tema."),
         ])
         switch_row.addWidget(self.source_switch)
         self.source_hint = hint("")
@@ -436,20 +461,22 @@ class BdgdDialog(QDialog):
         aneel_layout.addWidget(actions)
         self.base_sources.addWidget(aneel)
         self.postgres_browser = PostgresBrowser(self.iface, self)
+        self.postgres_browser.catalogChanged.connect(self._postgres_catalog_changed)
+        self.postgres_browser.devRequested.connect(self._dev_requested)
         self.base_sources.addWidget(self.postgres_browser)
         root.addWidget(self.base_sources, 1)
-        # Visual order is PostgreSQL first; stack index 1 is PostgreSQL, 0 is ANEEL.
-        self.source_switch.changed.connect(lambda segment: self.base_sources.setCurrentIndex(1 - segment))
+        # Always opens in the catalog: index 0 is ANEEL's list, 1 is PostgreSQL.
+        self.source_switch.changed.connect(self.base_sources.setCurrentIndex)
         self.base_sources.currentChanged.connect(self._sync_source_switch)
-        saved = self.ui_settings.value(UI_SETTINGS + "source", "postgres")
-        self.base_sources.setCurrentIndex(0 if saved == "aneel" else 1)
         self._sync_source_switch(self.base_sources.currentIndex())
         self._add_page(page)
 
     def prepare_database(self):
-        if self.database_thread and self.database_thread.isRunning():
+        if self.move_thread is not None or self.database_thread and self.database_thread.isRunning():
             return
         self.database_retry.hide()
+        self.database_retry.setText("Tentar novamente")
+        self.database_card.show()
         self.database_progress.show()
         self.database_progress.setRange(0, 0)
         self.database_status.setText("Verificando o banco local…")
@@ -460,6 +487,34 @@ class BdgdDialog(QDialog):
         self.database_thread.failed.connect(self._database_failed)
         self.database_thread.finished.connect(self._database_finished)
         self.database_thread.start()
+
+    def defer_database(self):
+        """Downloads and the assistant work without the PostgreSQL components."""
+        if self.database_ready or self.database_thread is not None:
+            return
+        self.database_status.setText("O banco local ainda não foi iniciado. Baixar bases e usar o assistente não depende dele.")
+        self.database_progress.hide()
+        self.database_retry.setText("Preparar banco")
+        self.database_retry.show()
+        self._show_database_card()
+
+    @staticmethod
+    def database_installed() -> bool:
+        return (default_root() / "state.json").exists() or bool(QSettings().value(UI_SETTINGS + "database_legacy_root", ""))
+
+    def _show_database_card(self):
+        """Only shown while the database needs attention."""
+        preparing = self.database_thread is not None or self.base_sources.currentIndex() == 1
+        self.database_card.setVisible(preparing and not self.database_ready)
+
+    def _prepare_source(self, stack_index: int):
+        """Load what the chosen source needs the first time it is opened."""
+        self._show_database_card()
+        if stack_index == 0:
+            if not self.items:
+                self.reload_catalog()
+        elif not self.database_ready:
+            self.prepare_database()
 
     def _database_progress(self, message, percent):
         self.database_status.setText(message)
@@ -485,11 +540,20 @@ class BdgdDialog(QDialog):
             self.database_status.setText("Banco local pronto · PostgreSQL e PostGIS configurados automaticamente.", "success")
             self.database_progress.hide()
             self.postgres_browser.select_connection(CONNECTION_NAME)
+            self._show_database_card()
+            self._show_database_folder()
+            if self.pending_import:
+                self._start_import()
         except Exception:
             self._database_failed("O banco foi preparado, mas a conexão no QGIS falhou. Clique em Tentar novamente.")
 
     def _database_failed(self, message):
         self.database_ready = False
+        if self.pending_import:
+            self.pending_import = []
+            self._import_controls(False)
+            self.status.setText("A importação não começou: o banco não pôde ser preparado.", "warning")
+        self.database_card.show()
         self.database_status.setText(message, "warning")
         self.database_progress.hide()
         self.database_retry.show()
@@ -500,15 +564,12 @@ class BdgdDialog(QDialog):
             self.database_thread = None
 
     def _sync_source_switch(self, stack_index: int):
-        self.source_switch.setCurrentIndex(1 - stack_index)
+        self.source_switch.setCurrentIndex(stack_index)
         self.source_hint.setText(
-            "Consulta o catálogo do banco local. Os nomes físicos permanecem inalterados."
+            "A original é protegida contra mudanças; edite e teste na dev."
             if stack_index == 1 else
-            "Publicações oficiais em File Geodatabase; downloads retomáveis e verificação de espaço."
+            "Publicações oficiais da ANEEL. Depois do download, você escolhe: PostgreSQL ou uso local."
         )
-
-    def _remember_source(self, stack_index: int):
-        self.ui_settings.setValue(UI_SETTINGS + "source", "postgres" if stack_index == 1 else "aneel")
 
     def _build_aneel_page(self):
         page = QWidget()
@@ -521,7 +582,7 @@ class BdgdDialog(QDialog):
         row.setSpacing(8)
         self.distributor_combo = QComboBox()
         self.distributor_combo.setEditable(True)
-        self.distributor_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.distributor_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.distributor_combo.currentTextChanged.connect(self.populate_years)
         row.addWidget(field_label("Distribuidora"))
         row.addWidget(self.distributor_combo, 1)
@@ -540,16 +601,16 @@ class BdgdDialog(QDialog):
         self.sync_badge = publications.add_header_widget(Badge("", "neutral"))
         self.base_table = QTableWidget(0, 5)
         self.base_table.setHorizontalHeaderLabels(["Ano", "Estado", "Versão publicada", "Tamanho local", "Atualização"])
-        self.base_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.base_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.base_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.base_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.base_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.base_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.base_table.setAlternatingRowColors(True)
         self.base_table.setShowGrid(False)
         self.base_table.verticalHeader().setVisible(False)
         self.base_table.verticalHeader().setDefaultSectionSize(30)
         header = self.base_table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.base_table.setMinimumHeight(240)
         self.base_table.itemSelectionChanged.connect(self._base_selection_changed)
         publications.add(self.base_table, 1)
@@ -561,28 +622,44 @@ class BdgdDialog(QDialog):
         self.details = QLabel("")
         self.details.setObjectName("detailPanel")
         self.details.setWordWrap(True)
-        self.details.setTextFormat(Qt.RichText)
-        self.details.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.details.setTextFormat(Qt.TextFormat.RichText)
+        self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         publications.add(self.details)
         root.addWidget(publications, 1)
 
         location = QWidget()
         form = QFormLayout(location)
         form.setContentsMargins(0, 0, 0, 0)
-        self.catalog_edit = QLineEdit(DEFAULT_CATALOG)
+        self.catalog_edit = QLineEdit(DEFAULT_CATALOG if Path(DEFAULT_CATALOG).is_file() else "")
+        self.catalog_edit.setPlaceholderText("Vazio: lista oficial da ANEEL, pela internet")
         choose_catalog = QPushButton("Escolher…")
         choose_catalog.clicked.connect(self.choose_catalog)
         catalog_row = QHBoxLayout()
         catalog_row.addWidget(self.catalog_edit, 1)
         catalog_row.addWidget(choose_catalog)
-        form.addRow("Catálogo de publicações", catalog_row)
-        self.storage_edit = QLineEdit(DEFAULT_STORAGE)
+        form.addRow("Catálogo CSV (opcional)", catalog_row)
+        self.storage_edit = QLineEdit(self.ui_settings.value(STORAGE_SETTING, "") or DEFAULT_STORAGE)
+        self.storage_edit.editingFinished.connect(self._remember_storage)
         choose_storage = QPushButton("Escolher…")
         choose_storage.clicked.connect(self.choose_storage)
         storage_row = QHBoxLayout()
         storage_row.addWidget(self.storage_edit, 1)
         storage_row.addWidget(choose_storage)
         form.addRow("Pasta das bases", storage_row)
+        self.database_folder = QLabel("")
+        self.database_folder.setWordWrap(True)
+        self.move_database_button = QPushButton("Mover para outra unidade…")
+        self.move_database_button.setAutoDefault(False)
+        self.move_database_button.clicked.connect(self.move_database)
+        self.clean_database_button = QPushButton("Apagar cópia antiga…")
+        self.clean_database_button.setAutoDefault(False)
+        self.clean_database_button.clicked.connect(self.delete_old_database)
+        database_row = QHBoxLayout()
+        database_row.addWidget(self.database_folder, 1)
+        database_row.addWidget(self.clean_database_button)
+        database_row.addWidget(self.move_database_button)
+        form.addRow("Banco PostgreSQL", database_row)
+        self._show_database_folder()
         advanced = Card()
         advanced.add(CollapsibleSection("Opções avançadas de armazenamento", location, expanded=False))
         root.addWidget(advanced)
@@ -593,7 +670,7 @@ class BdgdDialog(QDialog):
         bar.setContentsMargins(12, 10, 12, 10)
         reload_button = QPushButton("Atualizar catálogo")
         reload_button.setObjectName("ghostAction")
-        reload_button.clicked.connect(self.reload_catalog)
+        reload_button.clicked.connect(lambda: self.reload_catalog(force=True))
         bar.addWidget(reload_button)
         bar.addStretch(1)
         bar.addWidget(field_label("Camadas"))
@@ -604,17 +681,19 @@ class BdgdDialog(QDialog):
         bar.addWidget(self.local_profile_combo)
         self.local_profile_note = QLabel(PROFILES["essential"]["description"])
         self.local_profile_combo.setToolTip(self.local_profile_note.text())
-        self.sync_button = QPushButton("Baixar selecionadas")
+        self.sync_button = QPushButton("Baixar selecionada")
+        self.sync_button.setObjectName("primaryAction")
         self.sync_button.clicked.connect(self.begin_sync)
         self.pause_sync_button = QPushButton("Pausar download")
         self.pause_sync_button.setEnabled(False)
-        self.pause_sync_button.clicked.connect(self.pause_download)
-        self.add_button = QPushButton("Adicionar ao mapa")
-        self.add_button.setObjectName("primaryAction")
-        self.add_button.clicked.connect(self.add_layers)
+        self.pause_sync_button.clicked.connect(self._pause)
+        self.use_button = QPushButton("Usar base…")
+        self.use_button.setObjectName("primaryAction")
+        self.use_button.setToolTip("Importar para o PostgreSQL ou usar direto do arquivo")
+        self.use_button.clicked.connect(lambda: self.choose_destination([item.friendly_name for item in self._selected_base_items()]))
         bar.addWidget(self.sync_button)
         bar.addWidget(self.pause_sync_button)
-        bar.addWidget(self.add_button)
+        bar.addWidget(self.use_button)
         return page, actions
 
     # -------------------------------------------------------- step 2 analysis
@@ -779,14 +858,14 @@ class BdgdDialog(QDialog):
         side.addSpacing(4)
         side.addWidget(checks_title)
         self.analysis_checks_label = QLabel("")
-        self.analysis_checks_label.setTextFormat(Qt.RichText)
+        self.analysis_checks_label.setTextFormat(Qt.TextFormat.RichText)
         self.analysis_checks_label.setWordWrap(True)
         side.addWidget(self.analysis_checks_label)
         side.addStretch(1)
         self.analysis_button = QPushButton("Executar análise")
         self.analysis_button.setObjectName("primaryAction")
         self.analysis_button.setMinimumHeight(40)
-        self.analysis_button.setCursor(Qt.PointingHandCursor)
+        self.analysis_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.analysis_button.setToolTip("Ctrl+Enter")
         self.analysis_button.clicked.connect(self.begin_analysis)
         side.addWidget(self.analysis_button)
@@ -800,7 +879,7 @@ class BdgdDialog(QDialog):
     def _chip(self, text: str, checked: bool) -> QCheckBox:
         widget = QCheckBox(text)
         widget.setProperty("chip", True)
-        widget.setCursor(Qt.PointingHandCursor)
+        widget.setCursor(Qt.CursorShape.PointingHandCursor)
         widget.setChecked(checked)
         widget.stateChanged.connect(self.update_analysis_estimate)
         return widget
@@ -836,7 +915,7 @@ class BdgdDialog(QDialog):
         self.processing_stage.setWordWrap(True)
         head.addWidget(self.processing_stage, 1)
         self.processing_badge = Badge("", "running")
-        head.addWidget(self.processing_badge, 0, Qt.AlignTop)
+        head.addWidget(self.processing_badge, 0, Qt.AlignmentFlag.AlignTop)
         overview.add(head)
         overall_row = QHBoxLayout()
         overall_row.addWidget(field_label("Progresso geral"))
@@ -1017,10 +1096,18 @@ class BdgdDialog(QDialog):
         )
         if path:
             self.storage_edit.setText(path)
+            self._remember_storage()
             self.local_size_cache.clear()
             self.update_details()
             self._refresh_base_table()
             self.update_analysis_estimate()
+
+    def _remember_storage(self):
+        """The assistant looks for the downloaded bases in the same folder."""
+        path = self.storage_edit.text().strip()
+        if path != self.ui_settings.value(STORAGE_SETTING, ""):
+            self.ui_settings.setValue(STORAGE_SETTING, path)
+            self.storageChanged.emit()
 
     def _local_size(self, item: CatalogItem) -> int:
         folder = Path(self.storage_edit.text()) / item.friendly_name
@@ -1045,16 +1132,20 @@ class BdgdDialog(QDialog):
         self.base_table.blockSignals(True)
         self.base_table.setRowCount(len(items))
         counts = {"success": 0, "warning": 0, "neutral": 0}
+        browser = getattr(self, "postgres_browser", None)
+        imported = browser.imported_bases() if browser else {}
         for row, item in enumerate(items):
             state = read_state(self.storage_edit.text(), item.friendly_name)
             gdb = find_gdb(self.storage_edit.text(), item.friendly_name)
             if gdb and state.get("item_id") == item.item_id:
-                status, kind = "● Sincronizada", "success"
+                status, kind = "● Baixada", "success"
             elif gdb:
                 status, kind = "● Desatualizada", "warning"
             else:
                 status, kind = "○ Não baixada", "neutral"
             counts[kind] += 1
+            if item.friendly_name in imported:
+                status += " · no PostgreSQL"
             values = [
                 str(item.year), status, item.original_title,
                 human_size(self._local_size(item)) if gdb else "—",
@@ -1063,7 +1154,7 @@ class BdgdDialog(QDialog):
             foreground, _background = STATUS_COLORS[kind]
             for column, value in enumerate(values):
                 cell = QTableWidgetItem(value)
-                cell.setData(Qt.UserRole, item.year)
+                cell.setData(Qt.ItemDataRole.UserRole, item.year)
                 if column == 1:
                     cell.setForeground(QColor(foreground))
                 if column == 4 and item.modified_raw:
@@ -1071,14 +1162,16 @@ class BdgdDialog(QDialog):
                 self.base_table.setItem(row, column, cell)
             if str(item.year) == active_year:
                 self.base_table.selectRow(row)
+                self.base_table.scrollToItem(self.base_table.item(row, 0))
         self.base_table.blockSignals(False)
         if items:
             self.sync_badge.set_status(
-                f'{counts["success"]}/{len(items)} sincronizadas',
+                f'{counts["success"]}/{len(items)} baixadas',
                 "success" if counts["success"] == len(items) else "warning" if counts["success"] else "neutral",
             )
         else:
             self.sync_badge.set_status("", "neutral")
+        self._update_catalog_actions()
 
     def _base_selection_changed(self):
         rows = sorted({index.row() for index in self.base_table.selectedIndexes()})
@@ -1087,7 +1180,25 @@ class BdgdDialog(QDialog):
         year_item = self.base_table.item(rows[-1], 0)
         if year_item:
             self.year_combo.setCurrentText(year_item.text())
-        self.sync_button.setText(f"Baixar {len(rows)} selecionada(s)" if len(rows) > 1 else "Baixar selecionada")
+        self._update_catalog_actions()
+
+    def _pending_items(self) -> list[CatalogItem]:
+        """Selected bases that are missing or older than the published version."""
+        storage = self.storage_edit.text()
+        return [item for item in self._selected_base_items()
+                if read_state(storage, item.friendly_name).get("item_id") != item.item_id or not find_gdb(storage, item.friendly_name)]
+
+    def _update_catalog_actions(self):
+        """One main action at a time: download what is missing, then use it."""
+        if not hasattr(self, "use_button"):
+            return
+        selected, pending = self._selected_base_items(), self._pending_items()
+        imported = self.postgres_browser.imported_bases() if hasattr(self, "postgres_browser") else {}
+        ready = [item for item in selected if item not in pending or item.friendly_name in imported]
+        self.sync_button.setVisible(bool(pending) or not selected)
+        self.sync_button.setText(f"Baixar {len(pending)} selecionadas" if len(pending) > 1 else "Baixar selecionada")
+        self.use_button.setVisible(bool(selected) and len(ready) == len(selected))
+        self.use_button.setText(f"Usar {len(selected)} bases…" if len(selected) > 1 else "Usar base…")
 
     def _selected_base_items(self) -> list[CatalogItem]:
         distributor = self.distributor_combo.currentText().strip()
@@ -1101,15 +1212,42 @@ class BdgdDialog(QDialog):
             return [current] if current else []
         return [item for item in self.items if item.distributor == distributor and item.year in years]
 
-    def reload_catalog(self):
-        if self._using_postgres() and not Path(self.catalog_edit.text()).is_file():
+    def reload_catalog(self, force: bool = False):
+        """Read the user's CSV or, without one, the official list published by ANEEL."""
+        path = self.catalog_edit.text().strip()
+        if self._using_postgres() and not Path(path).is_file():
             self._source_changed()
-            self.status.setText('PostgreSQL disponível sem catálogo CSV local.')
+            self.status.setText("Pronto. Fonte atual: PostgreSQL.", "info")
             return
-        try:
-            self.items = load_catalog(self.catalog_edit.text())
-        except Exception as exc:
-            QMessageBox.critical(self, "Catálogo BDGD", f"Não foi possível ler o catálogo:\n{exc}")
+        if path:
+            try:
+                items = load_catalog(path)
+            except Exception as exc:
+                QMessageBox.critical(self, "Catálogo BDGD", f"Não foi possível ler o catálogo:\n{exc}")
+                return
+            self._show_catalog(items)
+            return
+        rows, age = self.online_catalog.cached()
+        if rows and not self.items:
+            self._show_catalog(newest_items(rows))
+        if force or not rows or age > MAX_AGE_SECONDS:
+            self.status.setText("Consultando a lista de bases publicadas pela ANEEL…", "running")
+            self.online_catalog.refresh()
+
+    def _online_catalog_loaded(self, rows):
+        if not self.catalog_edit.text().strip():
+            self._show_catalog(newest_items(rows))
+
+    def _online_catalog_failed(self):
+        if self.items:
+            self.status.setText("A ANEEL não respondeu. A lista mostrada é a da última consulta.", "warning")
+        else:
+            self.status.setText("Não foi possível consultar a lista da ANEEL. Confira a internet e clique em Atualizar catálogo.", "warning")
+
+    def _show_catalog(self, items: list[CatalogItem]):
+        unchanged, self.items = items == self.items, items
+        if unchanged:  # Keep what the user is choosing.
+            self._catalog_status()
             return
         distributors = sorted({item.distributor for item in self.items})
         current = self.distributor_combo.currentText()
@@ -1121,6 +1259,9 @@ class BdgdDialog(QDialog):
             self.distributor_combo.setCurrentText(preferred)
         self.distributor_combo.blockSignals(False)
         self.populate_years()
+        self._catalog_status()
+
+    def _catalog_status(self):
         if self._using_postgres():
             self.status.setText("Pronto. Fonte atual: PostgreSQL.", "info")
         else:
@@ -1375,12 +1516,7 @@ class BdgdDialog(QDialog):
 
     # ----------------------------------------------------------- downloads
     def begin_sync(self):
-        items = self._selected_base_items()
-        pending = []
-        for item in items:
-            state = read_state(self.storage_edit.text(), item.friendly_name)
-            if state.get("item_id") != item.item_id or not find_gdb(self.storage_edit.text(), item.friendly_name):
-                pending.append(item)
+        pending = self._pending_items()
         if not pending:
             QMessageBox.information(self, "BDGD ANEEL", "As bases selecionadas já estão sincronizadas.")
             return
@@ -1388,10 +1524,10 @@ class BdgdDialog(QDialog):
             self,
             "Confirmar sincronização",
             f"Sincronizar {len(pending)} base(s)? Os downloads serão executados em sequência e podem ser retomados.",
-        ) != QMessageBox.Yes:
+        ) != QMessageBox.StandardButton.Yes:
             return
         self.sync_queue = sorted(pending, key=lambda item: item.year)
-        self.sync_total = len(self.sync_queue)
+        self.sync_total, self.synced = len(self.sync_queue), []
         self.sync_button.setEnabled(False)
         self.pause_sync_button.setEnabled(True)
         self.progress.setVisible(True)
@@ -1406,14 +1542,17 @@ class BdgdDialog(QDialog):
             QTimer.singleShot(1500, lambda: self.progress.setVisible(bool(self.sync_queue)))
             self._refresh_base_table()
             self.update_analysis_estimate()
-            self.status.setText("Sincronização da seleção concluída.")
+            self.status.setText("Download concluído. Escolha como usar a base.", "success")
+            if self.synced and self.isVisible():
+                QTimer.singleShot(0, lambda names=self.synced: self.choose_destination(names))
             return
         item = self.sync_queue.pop(0)
         self.selected_item = item
         completed = self.sync_total - len(self.sync_queue)
         self.status.setText(f"Consultando {item.friendly_name} ({completed}/{self.sync_total})…")
-        reply = QgsNetworkAccessManager.instance().head(QNetworkRequest(QUrl(item.download_url)))
-        reply.finished.connect(lambda: self._head_finished(reply))
+        # Kept in the window: Python may discard a reply that only its own handler refers to, and QGIS crashes.
+        self.head_reply = QgsNetworkAccessManager.instance().head(QNetworkRequest(QUrl(item.download_url)))
+        self.head_reply.finished.connect(self._head_finished)
 
     def pause_download(self):
         self.sync_queue.clear()
@@ -1421,6 +1560,10 @@ class BdgdDialog(QDialog):
             self.current_reply.abort()
             self.status.setText("Download pausado. O arquivo parcial foi preservado.")
         else:
+            reply, self.head_reply = self.head_reply, None
+            if reply is not None:
+                reply.abort()
+                reply.deleteLater()
             self.status.setText("Fila de sincronização pausada.")
             self.sync_button.setEnabled(True)
             self.pause_sync_button.setEnabled(False)
@@ -1432,9 +1575,12 @@ class BdgdDialog(QDialog):
         self.progress.setRange(0, 100)
         self.status.setText(message)
 
-    def _head_finished(self, reply):
+    def _head_finished(self):
+        reply, self.head_reply = self.head_reply, None
+        if reply is None:  # Paused before the server answered.
+            return
         try:
-            if reply.error() != QNetworkReply.NoError:
+            if reply.error() != QNetworkReply.NetworkError.NoError:
                 raise RuntimeError(reply.errorString())
             size = int(bytes(reply.rawHeader(b"Content-Length")) or b"0")
         except Exception as exc:
@@ -1484,7 +1630,7 @@ class BdgdDialog(QDialog):
     def _open_output(self):
         if self.output_file is not None:
             return
-        status = int(self.current_reply.attribute(QNetworkRequest.HttpStatusCodeAttribute) or 0)
+        status = int(self.current_reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute) or 0)
         append = self._existing_part > 0 and status == 206
         self.base_received = self._existing_part if append else 0
         self.output_file = self._part_path.open("ab" if append else "wb")
@@ -1505,9 +1651,9 @@ class BdgdDialog(QDialog):
             self.output_file.close()
         reply, self.current_reply, self.output_file = self.current_reply, None, None
         self.sync_button.setEnabled(False)
-        if reply.error() != QNetworkReply.NoError:
+        if reply.error() != QNetworkReply.NetworkError.NoError:
             error = reply.errorString()
-            cancelled = reply.error() == QNetworkReply.OperationCanceledError
+            cancelled = reply.error() == QNetworkReply.NetworkError.OperationCanceledError
             reply.deleteLater()
             self._stop_sync("Download pausado. O arquivo parcial foi preservado." if cancelled else "Falha no download.")
             if cancelled:
@@ -1538,6 +1684,8 @@ class BdgdDialog(QDialog):
             self.status.setText(f"{item.friendly_name} sincronizada com sucesso.")
             self.update_details()
             self._refresh_base_table()
+            self.synced.append(item.friendly_name)
+            self.baseDownloaded.emit(item.friendly_name)
             self._sync_next()
 
         def failed(message):
@@ -1551,14 +1699,236 @@ class BdgdDialog(QDialog):
         self.extract_thread.finished.connect(lambda: setattr(self, "extract_thread", None))
         self.extract_thread.start()
 
-    def add_layers(self):
-        item = self.current_item()
-        if item is None:
+    # -------------------------------------------------- where a base is used
+    def choose_destination(self, names):
+        """After a download, or for bases already here: PostgreSQL or the local file."""
+        if not names or self.import_thread is not None or self.pending_import or self.move_thread is not None:
             return
-        gdb = find_gdb(self.storage_edit.text(), item.friendly_name)
+        imported = self.postgres_browser.imported_bases()
+        dialog = DestinationDialog(names, imported, PROFILES[self.local_profile_combo.currentData() or "essential"]["title"], self)
+        dialog.exec()
+        choice, on_map = dialog.choice, dialog.on_map.isChecked()
+        dialog.deleteLater()
+        if choice == "open":
+            self._open_schemas([schema for name in names for schema in sorted(imported[name])])
+        elif choice:
+            missing = [name for name in names if not find_gdb(self.storage_edit.text(), name)]
+            if missing:
+                self.status.setText(f"Baixe primeiro: {', '.join(missing)}.", "warning")
+            elif choice == "import":
+                self._request_import([(name, find_gdb(self.storage_edit.text(), name)) for name in names])
+            else:
+                if on_map:
+                    for name in names:
+                        self.add_layers(name)
+                self.localChosen.emit(list(names))
+
+    def _open_schemas(self, schemas):
+        """Show bases in the PostgreSQL page."""
+        browser = self.postgres_browser
+        entries = [entry for entry in browser.entries if entry["schema"] in schemas]
+        if entries:
+            originals = [schema for schema in schemas if not schema.endswith(DEV_SUFFIX)] or schemas
+            browser.show_schemas(entries[0]["distributor"], originals)
+            browser.distributor_combo.setCurrentText(entries[0]["distributor"])
+            browser.populate_years()
+        self.base_sources.setCurrentIndex(1)
+
+    def _request_import(self, bases, connection=CONNECTION_NAME):
+        if self.import_thread is not None or self.pending_import or self.move_thread is not None:
+            return
+        if connection == CONNECTION_NAME and not self.database_ready:
+            if not self.database_installed() and QMessageBox.question(
+                self, "Preparar o PostgreSQL",
+                "O banco local ainda não está instalado neste computador. Ele será baixado agora (cerca de 480 MiB, com 3 GiB livres) "
+                "e a importação começa em seguida. Continuar?",
+            ) != QMessageBox.StandardButton.Yes:
+                return
+        self.pending_import, self.import_connection = list(bases), connection
+        self._import_controls(True)
+        if connection == CONNECTION_NAME and not self.database_ready:
+            self.status.setText("Preparando o banco. A importação começa em seguida…", "running")
+            self.prepare_database()
+        else:
+            self._start_import()
+
+    def _start_import(self):
+        bases, self.pending_import = self.pending_import, []
+        try:
+            saved = QgsProviderRegistry.instance().providerMetadata("postgres").findConnection(self.import_connection)
+            information = QgsDataSourceUri(saved.uri()).connectionInfo(True)
+        except Exception:
+            self._import_failed("A conexão do PostgreSQL não está disponível. Confira-a no Navegador do QGIS.")
+            return
+        self.import_thread = ImportThread(information, [(name, None if gdb is None else str(gdb)) for name, gdb in bases])
+        self.import_thread.progress.connect(self._import_progress)
+        self.import_thread.succeeded.connect(self._import_succeeded)
+        self.import_thread.failed.connect(self._import_failed)
+        self.import_thread.finished.connect(self._import_finished)
+        self.import_thread.start()
+
+    # ------------------------------------------------- where the database is
+    def _show_database_folder(self):
+        try:
+            place = ManagedDatabase().location()
+        except DatabaseError:
+            place = None
+        movable = place is not None and not place["legacy"]
+        self.move_database_button.setEnabled(movable)
+        self.clean_database_button.setVisible(bool(movable and place["previous"] and Path(place["previous"]).exists()))
+        if place is None:
+            self.database_folder.setText("Ainda não instalado.")
+            return
+        folder = Path(place["data"])
+        try:
+            free = f" · {human_size(shutil.disk_usage(folder).free)} livres em {folder.drive}"
+        except OSError:
+            free = " · unidade não encontrada"
+        self.database_folder.setText(f"{folder}{free}")
+        self.clean_database_button.setToolTip(f"Cópia deixada pela mudança: {place['previous']}")
+
+    def _database_busy(self) -> str:
+        """Why the server cannot be stopped now; empty when it can."""
+        if self.import_thread is not None or self.pending_import or self.move_thread is not None:
+            return "Aguarde o fim da operação em andamento no banco."
+        if self.analysis_thread is not None:
+            return "Aguarde o fim da análise em andamento."
+        if self.database_thread is not None:
+            return "Aguarde o banco terminar de ser preparado."
+        if any(layer.providerType() == "postgres" and layer.isEditable() for layer in QgsProject.instance().mapLayers().values()
+               if isinstance(layer, QgsVectorLayer)):
+            return "Salve ou cancele a edição das camadas do PostgreSQL antes de continuar."
+        return ""
+
+    def move_database(self):
+        busy = self._database_busy()
+        if busy:
+            QMessageBox.information(self, "Mover o banco", busy)
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Escolha a unidade ou pasta para o banco", "")
+        if not folder or QMessageBox.question(
+            self, "Mover o banco",
+            f"O banco com todas as bases, originais e dev, vai para {Path(folder) / 'ExploradorBDGD'}.\n\nEle fica desligado durante a "
+            "cópia, também para a IA e para outras janelas do QGIS. Cada arquivo é conferido e, se algo falhar, o banco continua onde "
+            "está. A cópia atual só é apagada se você pedir depois. Continuar?",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._run_move(MoveThread(folder), self._database_moved)
+
+    def delete_old_database(self):
+        busy = self._database_busy()
+        old = ManagedDatabase().location()["previous"]
+        if busy or QMessageBox.question(
+            self, "Apagar cópia antiga",
+            f"Apagar {old}?\n\nÉ a cópia de antes da mudança. O que você alterou depois está só no banco novo, que não será tocado. "
+            "Não é possível desfazer.",
+        ) != QMessageBox.StandardButton.Yes:
+            if busy:
+                QMessageBox.information(self, "Apagar cópia antiga", busy)
+            return
+        self._run_move(MoveThread(), lambda size: self.status.setText(f"Cópia antiga apagada: {human_size(size)} liberados.", "success"))
+
+    def _run_move(self, thread, succeeded):
+        self.move_thread = thread
+        thread.progress.connect(self._move_progress)
+        thread.succeeded.connect(succeeded)
+        thread.failed.connect(lambda message: self.status.setText(message, "warning"))
+        thread.finished.connect(self._move_finished)
+        self.databaseStopping.emit()
+        self._import_controls(True, "Cancelar mudança")
+        self.move_database_button.setEnabled(False)
+        self.clean_database_button.setEnabled(False)
+        thread.start()
+
+    def _move_progress(self, message, percent):
+        self.progress.setRange(0, 0 if percent < 0 else 100)
+        self.progress.setValue(max(percent, 0))
+        self.status.setText(message, "running")
+
+    def _database_moved(self, result):
+        self._database_prepared(result)
+        self.status.setText(f"Banco movido para {result['data']} e conferido. A cópia antiga continua em {result['previous']}: confira suas "
+                            "bases e depois use Apagar cópia antiga para liberar o espaço.", "success")
+
+    def _move_finished(self):
+        thread, self.move_thread = self.move_thread, None
+        thread.deleteLater()
+        self._import_controls(False)
+        self.clean_database_button.setEnabled(True)
+        self._show_database_folder()
+        self.databaseStopping.emit()  # Connections opened meanwhile may be to the old server.
+        for layer in QgsProject.instance().mapLayers().values():
+            if isinstance(layer, QgsVectorLayer) and layer.providerType() == "postgres":
+                layer.dataProvider().reloadData()
+                layer.triggerRepaint()
+
+    def _import_controls(self, running: bool, cancel: str = "Cancelar importação"):
+        for button in (self.sync_button, self.use_button, self.postgres_browser.dev_button):
+            button.setEnabled(not running)
+        self.pause_sync_button.setText(cancel if running else "Pausar download")
+        self.pause_sync_button.setEnabled(running)
+        self.progress.setRange(0, 0 if running else 100)
+        self.progress.setVisible(running)
+
+    def _import_progress(self, message, percent):
+        self.progress.setRange(0, 100)
+        self.progress.setValue(percent)
+        self.status.setText(f"{message} {percent}%", "running")
+
+    def _import_succeeded(self, results):
+        self.schemas_to_open = [schema for result in results for schema in (result["original"], result["dev"])]
+        kept = any(result.get("kept_dev") for result in results)
+        self.status.setText("PostgreSQL atualizado: original e dev prontas para o mapa, as análises e a IA."
+                            + (" A dev existente foi mantida." if kept else ""), "success")
+        self.postgres_browser.select_connection(self.import_connection)
+
+    def _import_failed(self, message):
+        self.status.setText(message, "warning")
+        self._import_controls(False)
+
+    def _import_finished(self):
+        thread, self.import_thread = self.import_thread, None
+        if thread is not None:
+            thread.deleteLater()
+        self._import_controls(False)
+
+    def _postgres_catalog_changed(self):
+        self._refresh_base_table()
+        if self.postgres_browser.entries:
+            self.databaseChanged.emit(self.postgres_browser.loaded_connection)
+        if self.schemas_to_open:
+            schemas, self.schemas_to_open = self.schemas_to_open, []
+            self._open_schemas(schemas)
+
+    def _dev_requested(self, name, replaces):
+        if replaces and QMessageBox.question(
+            self, "Refazer a versão dev",
+            f"A versão dev de {name.replace('_', ' ')} volta a ser igual à original. Todas as alterações feitas nela serão perdidas, "
+            "sem como desfazer. Continuar?",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._request_import([(name, None)], self.postgres_browser.loaded_connection)
+
+    def _pause(self):
+        if self.move_thread is not None:
+            self.status.setText("Cancelando. O banco volta a ser ligado onde estava…", "running")
+            self.move_thread.requestInterruption()
+        elif self.import_thread is not None:
+            self.status.setText("Cancelando a importação…", "running")
+            self.import_thread.requestInterruption()
+        elif self.pending_import:
+            self.pending_import = []
+            self._import_controls(False)
+            self.status.setText("Importação cancelada. O banco continua sendo preparado.")
+        else:
+            self.pause_download()
+
+    def add_layers(self, name):
+        """Show the downloaded geodatabase on the map, by theme."""
+        gdb = find_gdb(self.storage_edit.text(), name)
         if gdb is None:
-            QMessageBox.information(self, "BDGD ANEEL", "Sincronize a base antes de adicionar suas camadas.")
             return
+        distributor, year = name.rsplit("_", 1)
         all_details = [d for d in QgsProviderRegistry.instance().querySublayers(str(gdb)) if d.providerKey() == "ogr"]
         profile = self.local_profile_combo.currentData() or "essential"
         details = [d for d in all_details if matches_profile(d.name(), profile)]
@@ -1568,18 +1938,11 @@ class BdgdDialog(QDialog):
                 "Nenhuma camada da base corresponde ao perfil escolhido. Tente “Base completa — avançado”.",
             )
             return
-        profile_title = PROFILES[profile]["title"]
-        if QMessageBox.question(
-            self, "Adicionar camadas",
-            f"Adicionar {len(details)} de {len(all_details)} camadas usando o perfil “{profile_title}”?\n\n"
-            "Elas serão organizadas por tema e entrarão inicialmente ocultas.",
-        ) != QMessageBox.Yes:
-            return
         project = QgsProject.instance()
         root = project.layerTreeRoot()
-        group_name = f"BDGD • {item.distributor} • {item.year}"
+        group_name = f"BDGD • {distributor} • {year}"
         group = root.findGroup(group_name) or root.addGroup(group_name)
-        added, existing = 0, 0
+        added, existing, shown = 0, 0, []
         for detail in details:
             identity = json.dumps([str(gdb), detail.name(), detail.uri()])
             if any(layer.customProperty("bdgd/local_identity") == identity for layer in project.mapLayers().values()):
@@ -1593,8 +1956,12 @@ class BdgdDialog(QDialog):
                 semantic_group = group.findGroup(semantic_group_name) or group.addGroup(semantic_group_name)
                 project.addMapLayer(layer, False)
                 node = semantic_group.addLayer(layer)
-                node.setItemVisibilityChecked(False)
+                visible = layer.isSpatial() and layer.featureCount() <= MAX_VISIBLE_FEATURES
+                node.setItemVisibilityChecked(visible)
+                if visible:
+                    shown.append(layer)
                 added += 1
+        show_extent(self.iface, shown)
         self.status.setText(
             f"{added} camada(s) adicionada(s) por tema ao grupo {group_name}; "
             f"{existing} já estavam no projeto."
@@ -1655,7 +2022,7 @@ class BdgdDialog(QDialog):
             self,
             "Censo completo",
             "O censo completo pode levar muito tempo e gerar arquivos grandes. Deseja continuar?",
-        ) != QMessageBox.Yes:
+        ) != QMessageBox.StandardButton.Yes:
             return
         released_layers = self._release_analysis_output_layers(distributor, start_year, end_year)
         self.analysis_years = years
@@ -1927,30 +2294,64 @@ class BdgdDialog(QDialog):
 class BdgdAneelPlugin:
     def __init__(self, iface):
         self.iface, self.action, self.dialog = iface, None, None
+        self.assistant_action = self.assistant = self.dock = None
 
     def initGui(self):
         self.action = QAction(plugin_icon(), "Explorador BDGD", self.iface.mainWindow())
         self.action.setToolTip("Explorador BDGD — bases, camadas e análises da BDGD")
         self.action.triggered.connect(self.run)
-        self.iface.addPluginToDatabaseMenu("BDGD ANEEL", self.action)
-        self.iface.addToolBarIcon(self.action)
+        self.assistant_action = QAction(plugin_icon("assistant.svg"), "Assistente BDGD", self.iface.mainWindow())
+        self.assistant_action.setToolTip("Assistente BDGD — perguntar às bases da ANEEL em linguagem natural")
+        self.assistant_action.setCheckable(True)
+        self.assistant_action.triggered.connect(self.show_assistant)
+        for action in (self.action, self.assistant_action):
+            self.iface.addPluginToDatabaseMenu("BDGD ANEEL", action)
+            self.iface.addToolBarIcon(action)
+        if QSettings().value("bdgd_aneel_manager/assistant/mcp_ativo", False, type=bool):
+            # The user lets other AI programs query the bases: be ready for them.
+            QTimer.singleShot(0, self._get_assistant)
 
     def unload(self):
-        if self.action:
-            self.iface.removePluginDatabaseMenu("BDGD ANEEL", self.action)
-            self.iface.removeToolBarIcon(self.action)
+        for action in (self.action, self.assistant_action):
+            if action:
+                self.iface.removePluginDatabaseMenu("BDGD ANEEL", action)
+                self.iface.removeToolBarIcon(action)
+        if self.dock:
+            self.iface.removeDockWidget(self.dock)
+            self.dock.deleteLater()
+        if self.assistant:
+            self.assistant.shutdown()
+            self.assistant.deleteLater()
+        self.dock = self.assistant = None
         if self.dialog:
+            self.dialog.online_catalog.cancel()
+            for thread in (self.dialog.import_thread, self.dialog.move_thread):
+                if thread:
+                    thread.requestInterruption()
             if self.dialog.database_thread and self.dialog.database_thread.isRunning():
                 self.dialog.database_thread.requestInterruption()
             self.dialog.close()
 
-    def run(self):
+    def _open_dialog(self):
         if self.dialog is None:
             self.dialog = BdgdDialog(self.iface, self.iface.mainWindow())
+            self.dialog.assistantRequested.connect(self._ask_from_dialog)
+            self.dialog.baseDownloaded.connect(lambda _name: self._refresh_assistant())
+            self.dialog.localChosen.connect(lambda names: self._get_assistant().prepare_local(names))
+            self.dialog.databaseChanged.connect(self._refresh_assistant)
+            self.dialog.storageChanged.connect(self._refresh_assistant)
+            self.dialog.databaseStopping.connect(self._disconnect_assistant)
         self.dialog.show()
         self.dialog.raise_()
         self.dialog.activateWindow()
-        self.dialog.prepare_database()
+
+    def run(self):
+        self._open_dialog()
+        # Starting an installed database is quick; installing it waits until the user needs PostgreSQL.
+        if self.dialog.database_installed():
+            self.dialog.prepare_database()
+        else:
+            self.dialog.defer_database()
 
     def show_tab(self, index):
         """Open the plugin dialog on a specific workflow step."""
@@ -1958,3 +2359,50 @@ class BdgdAneelPlugin:
         index = max(0, min(int(index), self.dialog.tabs.count() - 1))
         self.dialog._go_to_page(index)
         return index
+
+    # ------------------------------------------------------------- assistant
+    def _get_assistant(self):
+        """Create the assistant only when it is used, to keep QGIS start-up light."""
+        if self.assistant is None:
+            from .assistant.controller import AssistantController
+            self.assistant = AssistantController(self.iface, BdgdDialog._plugin_version())
+            self.assistant.resume()
+        return self.assistant
+
+    def show_assistant(self, visible=True):
+        """Show or hide the chat panel."""
+        if self.dock is None:
+            if not visible:
+                return
+            from .assistant.panel import AssistantDock
+            window = self.iface.mainWindow()
+            self.dock = AssistantDock(self._get_assistant(), self.open_downloads, window)
+            self.dock.toggleViewAction().toggled.connect(self.assistant_action.setChecked)
+            if not window.restoreDockWidget(self.dock):
+                self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dock)
+                window.resizeDocks([self.dock], [420], Qt.Orientation.Horizontal)
+        self.dock.setVisible(visible)
+        if visible:
+            self.dock.raise_()
+        self.assistant_action.setChecked(visible)
+
+    def open_downloads(self):
+        """Open the official downloads; they do not need the PostgreSQL components."""
+        self._open_dialog()
+        self.dialog.defer_database()
+        self.dialog.base_sources.setCurrentIndex(0)
+        self.dialog._go_to_page(PAGE_DATA)
+
+    def _ask_from_dialog(self):
+        self.dialog.close()  # Downloads and analyses in progress continue.
+        self.show_assistant()
+
+    def _disconnect_assistant(self):
+        engine = self.assistant.workspace.engine if self.assistant is not None else None
+        if engine is not None:
+            threading.Thread(target=engine.disconnect, daemon=True).start()  # May wait for a query to end.
+
+    def _refresh_assistant(self, connection=""):
+        """The assistant opens everything by itself when created; later it follows what changes."""
+        if self.assistant is not None:
+            self.assistant.refresh_bases(connection)

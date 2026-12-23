@@ -24,10 +24,15 @@ def fade_in(widget: QWidget, duration: int = 170):
     animation.setDuration(duration)
     animation.setStartValue(0.0)
     animation.setEndValue(1.0)
-    animation.setEasingCurve(QEasingCurve.OutCubic)
+    animation.setEasingCurve(QEasingCurve.Type.OutCubic)
     animation.finished.connect(lambda: widget.setGraphicsEffect(None))
-    animation.start(QPropertyAnimation.DeleteWhenStopped)
+    animation.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
     return animation
+
+
+def item_alignment(flags) -> int:
+    """Alignment for table items: a number in Qt 5 and Qt 6 alike."""
+    return int(getattr(flags, "value", flags))
 
 
 def hint(text: str, wrap: bool = True) -> QLabel:
@@ -46,7 +51,7 @@ def field_label(text: str) -> QLabel:
 def divider() -> QFrame:
     line = QFrame()
     line.setObjectName("divider")
-    line.setFrameShape(QFrame.NoFrame)
+    line.setFrameShape(QFrame.Shape.NoFrame)
     return line
 
 
@@ -99,8 +104,8 @@ class Badge(QLabel):
 
     def __init__(self, text: str = "", kind: str = "neutral", parent=None):
         super().__init__(text, parent)
-        self.setAlignment(Qt.AlignCenter)
-        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.set_status(text, kind)
 
     def set_status(self, text: str, kind: str = "neutral"):
@@ -132,7 +137,7 @@ class StatusLine(QLabel):
     def __init__(self, text: str = "", parent=None):
         super().__init__(parent)
         self.setWordWrap(True)
-        self.setTextFormat(Qt.PlainText)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.level = "info"
         self.setText(text)
 
@@ -154,7 +159,7 @@ class SegmentedControl(QFrame):
     def __init__(self, options, parent=None):
         super().__init__(parent)
         self.setObjectName("segmented")
-        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(3, 3, 3, 3)
         layout.setSpacing(2)
@@ -166,7 +171,7 @@ class SegmentedControl(QFrame):
             button = QPushButton(label)
             button.setObjectName("segment")
             button.setCheckable(True)
-            button.setCursor(Qt.PointingHandCursor)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
             if tooltip:
                 button.setToolTip(tooltip)
             self.group.addButton(button, index)
@@ -198,8 +203,8 @@ class CollapsibleSection(QWidget):
         self.button = QToolButton()
         self.button.setObjectName("collapseHeader")
         self.button.setCheckable(True)
-        self.button.setCursor(Qt.PointingHandCursor)
-        self.button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.button.toggled.connect(self.set_expanded)
         layout.addWidget(self.button)
         self.body = body
@@ -208,7 +213,7 @@ class CollapsibleSection(QWidget):
         self.set_expanded(expanded)
 
     def set_expanded(self, expanded: bool):
-        self.button.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        self.button.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
         self.button.setText(self.title)
         self.body.setVisible(expanded)
         if self.button.isChecked() != expanded:
@@ -226,20 +231,20 @@ class EmptyState(QWidget):
         icon = QLabel(symbol)
         icon.setObjectName("emptyIcon")
         icon.setFixedSize(64, 64)
-        icon.setAlignment(Qt.AlignCenter)
-        layout.addWidget(icon, 0, Qt.AlignHCenter)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(icon, 0, Qt.AlignmentFlag.AlignHCenter)
         layout.addSpacing(8)
         self.title_label = QLabel(title)
         self.title_label.setObjectName("emptyTitle")
-        self.title_label.setAlignment(Qt.AlignCenter)
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.title_label)
         self.text_label = QLabel(text)
         self.text_label.setObjectName("emptyText")
-        self.text_label.setAlignment(Qt.AlignCenter)
+        self.text_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.text_label.setWordWrap(True)
         self.text_label.setMinimumWidth(380)
         self.text_label.setMaximumWidth(540)
-        layout.addWidget(self.text_label, 0, Qt.AlignHCenter)
+        layout.addWidget(self.text_label, 0, Qt.AlignmentFlag.AlignHCenter)
         layout.addSpacing(10)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -248,7 +253,7 @@ class EmptyState(QWidget):
             button = QPushButton(label)
             if primary:
                 button.setObjectName("primaryAction")
-            button.setCursor(Qt.PointingHandCursor)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(callback)
             row.addWidget(button)
             self.buttons.append(button)
@@ -300,7 +305,7 @@ class FlowLayout(QLayout):
         return self._items.pop(index) if 0 <= index < len(self._items) else None
 
     def expandingDirections(self):  # noqa: N802 - Qt API
-        return Qt.Orientations(0)
+        return Qt.Orientation(0)
 
     def hasHeightForWidth(self):  # noqa: N802 - Qt API
         return True
@@ -357,15 +362,15 @@ class NavItem(QFrame):
         super().__init__(parent)
         self.index, self.title, self.state = index, title, "pending"
         self.setObjectName("navItem")
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setProperty("active", False)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 9, 10, 9)
         layout.setSpacing(10)
         self.number = QLabel(str(index + 1))
         self.number.setFixedSize(26, 26)
-        self.number.setAlignment(Qt.AlignCenter)
-        layout.addWidget(self.number, 0, Qt.AlignTop)
+        self.number.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.number, 0, Qt.AlignmentFlag.AlignTop)
         texts = QVBoxLayout()
         texts.setSpacing(1)
         self.title_label = QLabel(title)
@@ -377,13 +382,13 @@ class NavItem(QFrame):
         texts.addWidget(self.subtitle_label)
         self.texts = QWidget()
         self.texts.setLayout(texts)
-        self.texts.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.texts.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self.texts, 1)
         self.shortcut = shortcut
         self._paint_number()
 
     def mousePressEvent(self, event):  # noqa: N802 - Qt API
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit(self.index)
         super().mousePressEvent(event)
 
@@ -451,9 +456,9 @@ class NavRail(QFrame):
         self.collapse_button.setObjectName("navCollapse")
         self.collapse_button.setText("«")
         self.collapse_button.setToolTip("Recolher ou expandir a navegação")
-        self.collapse_button.setCursor(Qt.PointingHandCursor)
+        self.collapse_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.collapse_button.clicked.connect(lambda: self.set_compact(not self.compact, user=True))
-        head.addWidget(self.collapse_button, 0, Qt.AlignTop)
+        head.addWidget(self.collapse_button, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(head)
         layout.addSpacing(14)
         self.items_layout = QVBoxLayout()

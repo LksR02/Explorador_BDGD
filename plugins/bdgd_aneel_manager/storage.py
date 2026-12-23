@@ -6,6 +6,9 @@ import shutil
 import zipfile
 from pathlib import Path
 
+DEFAULT_STORAGE = str(Path.home() / "Documents" / "BDGD_ANEEL")
+STORAGE_SETTING = "bdgd_aneel_manager/ui/storage"
+
 
 def state_path(base_dir: str | Path, name: str) -> Path:
     return Path(base_dir) / name / "sync.json"

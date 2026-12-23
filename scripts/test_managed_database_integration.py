@@ -101,6 +101,7 @@ try:
     plugin = BdgdAneelPlugin(Interface())
     with patch('bdgd_aneel_manager.database_worker.ManagedDatabase', side_effect=isolated_database), patch.object(BdgdDialog, 'reload_catalog'):
         plugin.run()
+        plugin.dialog.prepare_database()  # Installed on demand since 0.22.0.
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
             app.processEvents()
